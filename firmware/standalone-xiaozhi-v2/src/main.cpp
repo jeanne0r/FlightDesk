@@ -290,6 +290,10 @@ struct Aircraft {
   float altitude_m = 0;
   float speed_kmh = 0;
   float heading_deg = 0;
+  uint32_t received_ms = 0;
+  uint32_t source_age_ms = 0;
+  bool has_track = false;
+  float correction_x = 0, correction_y = 0;
   AircraftIcon icon = AircraftIcon::Medium;
 };
 
@@ -298,6 +302,14 @@ Aircraft aircraft[96];
 int aircraft_count = 0;
 const char *traffic_provider = "";
 bool traffic_live = false;
+constexpr uint32_t POSITION_TTL_MS = 45000;
+constexpr uint32_t TRAFFIC_LATE_MS = 20000;
+bool have_snapshot = false;
+uint32_t snapshot_ms = 0;
+
+uint32_t positionAge(const Aircraft &a, uint32_t now) {
+  return now - a.received_ms + a.source_age_ms;
+}
 int traffic_http_code = 0;
 bool traffic_attempted = false;
 
@@ -1005,6 +1017,7 @@ void startConfigServer() {
     }
     for (size_t i = 0; i < sizeof(categories) / sizeof(categories[0]); ++i) icon_counts[categories[i]] = counts[i];
     status["traffic_live"] = traffic_live;
+    status["traffic_age_s"] = have_snapshot ? int((millis() - snapshot_ms) / 1000) : -1;
     status["traffic_updates"] = traffic_updates;
     status["traffic_delay_ms"] = traffic_delay_ms;
     status["traffic_provider"] = traffic_provider;
@@ -2185,9 +2198,34 @@ int aircraftIconRadius(AircraftIcon icon) {
   return 7;
 }
 
+// Display only. Routes, distances and the recorded trail use observed positions.
+void aircraftPoint(const Aircraft &a, uint32_t now, int &x, int &y) {
+  const float scale = RADAR_R / float(max(1, settings.range_km));
+  const float angle = deg2rad(a.bearing_deg);
+  float dx = sinf(angle) * a.distance_km * scale;
+  float dy = -cosf(angle) * a.distance_km * scale;
+  if (!(following_aircraft && tracked_hex == a.hex)) {
+    if (a.has_track && a.speed_kmh > 0 && a.speed_kmh <= 1500) {
+      const float travel = min(positionAge(a, now), TRAFFIC_INTERVAL_MS) * a.speed_kmh / 3600000.0f;
+      dx += sinf(deg2rad(a.heading_deg)) * travel * scale;
+      dy -= cosf(deg2rad(a.heading_deg)) * travel * scale;
+    }
+    const float blend = max(0.0f, 1.0f - (now - a.received_ms) / 1500.0f);
+    dx += a.correction_x * blend;
+    dy += a.correction_y * blend;
+  }
+  x = CX + lroundf(dx);
+  y = CY + lroundf(dy);
+}
+
+bool onRadar(int x, int y) {
+  return hypotf(x - CX, y - CY) <= RADAR_R;
+}
+
 void drawAircraftSymbol(const Aircraft &a, bool selected) {
   int x, y;
-  polarToScreen(a.bearing_deg, a.distance_km, settings.range_km, x, y);
+  aircraftPoint(a, millis(), x, y);
+  if (!onRadar(x, y)) return;
   const int dx = x - CX;
   const int dy = y - CY;
   const int available = RADAR_R - static_cast<int>(ceilf(hypotf(dx, dy)));
@@ -2594,7 +2632,10 @@ void drawRadar() {
   if (following_aircraft) {
     drawButton(RADAR_FOLLOW, tracked_visible ? "SUIVI " + toDisplayText(tracked_callsign) : "SUIVI  SIGNAL PERDU", true);
   }
-  if (!aircraft_count) {
+  if (have_snapshot && !traffic_live) {
+    gfx->fillRoundRect(69, 144, 102, 16, 5, COL_PANEL);
+    drawCentered("TRAFIC " + String((millis() - snapshot_ms) / 1000) + " S", 148, COL_TEXT);
+  } else if (!aircraft_count) {
     if (traffic_live) drawCentered("AUCUN AVION", 148, COL_TEXT);
     else if (traffic_attempted) drawCentered("TRAFIC HORS LIGNE", 148, COL_TEXT);
   }
@@ -2629,7 +2670,11 @@ void finishTrafficCycle(bool live) {
   traffic_delay_ms = live ? TRAFFIC_INTERVAL_MS : TRAFFIC_RETRY_MS;
   last_traffic_ms = millis();
   traffic_provider_index = 0;
-  if (live) ++traffic_updates;
+  if (live) {
+    ++traffic_updates;
+    have_snapshot = true;
+    snapshot_ms = millis();
+  }
   else tracked_visible = false;
 }
 
@@ -2690,7 +2735,7 @@ bool applyTraffic(const DownloadResult &result) {
 
   JsonDocument filter;
   const char *fields[] = {"lat", "lon", "track", "true_heading", "mag_heading", "hex",
-                          "flight", "r", "t", "desc", "category", "ownOp", "alt_baro", "alt_geom", "gs"};
+                          "flight", "r", "t", "desc", "category", "ownOp", "alt_baro", "alt_geom", "gs", "seen_pos"};
   for (const char *field : fields) {
     filter["ac"][0][field] = true;
     filter["aircraft"][0][field] = true;
@@ -2702,6 +2747,15 @@ bool applyTraffic(const DownloadResult &result) {
   if (ac.isNull()) ac = doc["aircraft"].as<JsonArray>();
   if (ac.isNull()) return false;
 
+  // Match by ICAO address even when the provider reorders the response.
+  struct PreviousPoint { char hex[7]; int x, y; };
+  static PreviousPoint previous[sizeof(aircraft) / sizeof(aircraft[0])];
+  const uint32_t received = millis();
+  const int previous_count = traffic_live && !following_aircraft ? aircraft_count : 0;
+  for (int i = 0; i < previous_count; ++i) {
+    strlcpy(previous[i].hex, aircraft[i].hex.c_str(), sizeof(previous[i].hex));
+    aircraftPoint(aircraft[i], received, previous[i].x, previous[i].y);
+  }
   const String selected_hex = selected_index >= 0 ? aircraft[selected_index].hex : String();
   traffic_provider = TRAFFIC_PROVIDERS[result.request.index];
   selected_index = -1;
@@ -2709,6 +2763,8 @@ bool applyTraffic(const DownloadResult &result) {
   bool tracked_found = false;
   float tracked_lat = 0, tracked_lon = 0;
   for (JsonObject item : ac) {
+    const float age = jsonFloat(item["seen_pos"], 0);
+    if (!isfinite(age) || age >= POSITION_TTL_MS / 1000.0f) continue;
     if (String(jsonString(item["alt_baro"], "")) == "ground") continue;
     float lat = jsonFloat(item["lat"], NAN);
     float lon = jsonFloat(item["lon"], NAN);
@@ -2727,6 +2783,8 @@ bool applyTraffic(const DownloadResult &result) {
     const int index = aircraft_count < static_cast<int>(sizeof(aircraft) / sizeof(aircraft[0]))
                     ? aircraft_count++ : aircraft_count - 1;
     Aircraft &a = aircraft[index];
+    a.received_ms = received;
+    a.source_age_ms = uint32_t(max(0.0f, age) * 1000);
     a.hex = hex;
     if (selected_index == index) selected_index = -1;
     if (selected_hex.length() && a.hex == selected_hex) selected_index = index;
@@ -2748,8 +2806,20 @@ bool applyTraffic(const DownloadResult &result) {
     a.altitude_m = alt_ft * 0.3048f;
     a.speed_kmh = gs_kt * 1.852f;
     a.heading_deg = jsonFloat(item["track"], NAN);
-    if (isnan(a.heading_deg)) a.heading_deg = jsonFloat(item["true_heading"], NAN);
+    a.has_track = isfinite(a.heading_deg);
+    if (!a.has_track) a.heading_deg = jsonFloat(item["true_heading"], NAN);
     if (isnan(a.heading_deg)) a.heading_deg = jsonFloat(item["mag_heading"], a.bearing_deg);
+    a.correction_x = a.correction_y = 0;
+    for (int i = 0; i < previous_count && a.hex.length() == 6; ++i) {
+      if (a.hex != previous[i].hex) continue;
+      int x, y;
+      aircraftPoint(a, received, x, y);
+      if (hypotf(previous[i].x - x, previous[i].y - y) <= 12) {
+        a.correction_x = previous[i].x - x;
+        a.correction_y = previous[i].y - y;
+      }
+      break;
+    }
   }
   if (following_aircraft) {
     tracked_visible = tracked_found;
@@ -2876,6 +2946,31 @@ void serviceDownloadResult() {
   }
 }
 
+void expireTraffic(uint32_t now) {
+  if (!have_snapshot) return;
+  if (WiFi.status() != WL_CONNECTED || now - snapshot_ms >= TRAFFIC_LATE_MS) traffic_live = false;
+  if (now - snapshot_ms >= POSITION_TTL_MS) {
+    have_snapshot = false;
+    traffic_attempted = true;
+    tracked_visible = false;
+  }
+  int kept = 0;
+  for (int i = 0; i < aircraft_count; ++i) {
+    if (!have_snapshot || positionAge(aircraft[i], now) >= POSITION_TTL_MS) {
+      if (following_aircraft && aircraft[i].hex == tracked_hex) tracked_visible = false;
+      if (selected_index == i) {
+        selected_index = -1;
+        if (screen_mode != "photo") clearPhotoCache();
+      }
+      continue;
+    }
+    if (selected_index == i) selected_index = kept;
+    if (i != kept) aircraft[kept] = std::move(aircraft[i]);
+    ++kept;
+  }
+  aircraft_count = kept;
+}
+
 void updateAircraftPositions() {
   for (int i = 0; i < aircraft_count; ++i) {
     Aircraft &a = aircraft[i];
@@ -2891,7 +2986,7 @@ void refreshRadar(bool keep_aircraft = false) {
   traffic_provider_index = 0;
   traffic_attempted = false;
   traffic_live = false;
-  if (!keep_aircraft) aircraft_count = 0;
+  if (!keep_aircraft) { aircraft_count = 0; have_snapshot = false; }
   updateAircraftPositions();
   selected_index = -1;
   clearPhotoCache();
@@ -3747,7 +3842,8 @@ void handleTouch(int x, int y) {
   for (int i = 0; i < aircraft_count; ++i) {
     if (aircraft[i].distance_km > settings.range_km) continue;
     int ax, ay;
-    polarToScreen(aircraft[i].bearing_deg, aircraft[i].distance_km, settings.range_km, ax, ay);
+    aircraftPoint(aircraft[i], millis(), ax, ay);
+    if (!onRadar(ax, ay)) continue;
     float d = hypotf(x - ax, y - ay);
     if (d < best_px) {
       best_px = d;
@@ -3831,6 +3927,7 @@ void loop() {
   config_server.handleClient();
   serviceWifi();
   serviceSpeech();
+  expireTraffic(millis());
   serviceTouch();
   serviceDownloadResult();
   servicePendingSpeech();

@@ -89,3 +89,12 @@ This standalone firmware includes ArduinoOTA with hostname
   only brings them back. Choose **REGL → PREFS → BARRE FIXE** to keep them visible.
 - A green OpenStreetMap background matched to the radar center and range.
 - ArduinoOTA for later standalone updates.
+
+## Ball V3 radar
+
+The radar estimates motion from ground track and speed for up to 10 seconds
+from the reported position. Small corrections blend over 1.5 seconds. Touch
+selection uses the same position. Follow mode keeps the target centered and
+records only measured points. A late or disconnected feed shows its age in
+seconds. Individual positions expire after 45 seconds including provider
+`seen_pos` when available. `/status` reports `traffic_age_s` (-1 if unavailable).
