@@ -85,5 +85,7 @@ This standalone firmware includes ArduinoOTA with hostname
   weather forecast through the Xiaozhi speaker. Audio is downloaded before playback.
 - Gemini key setup on `http://<xiaozhi-ip>/ai`; the key is stored on the device.
 - Drag the radar to move the map. **HOME** recenters it on the selected postal code.
+  The radar buttons hide after eight seconds without a touch. The first touch
+  only brings them back. Choose **REGL → PREFS → BARRE FIXE** to keep them visible.
 - A green OpenStreetMap background matched to the radar center and range.
 - ArduinoOTA for later standalone updates.

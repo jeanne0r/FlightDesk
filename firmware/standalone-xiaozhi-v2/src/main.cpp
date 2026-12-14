@@ -70,9 +70,10 @@ constexpr Rect WIFI_BUTTON{50, 175, 64, 20};
 constexpr Rect SETTINGS_CLOSE{126, 175, 64, 20};
 constexpr Rect SETTINGS_INFO{154, 49, 35, 17};
 constexpr Rect SETTINGS_PREFS{51, 49, 38, 17};
-constexpr Rect PREF_VOICE{48, 78, 144, 23};
-constexpr Rect PREF_JOKES{48, 109, 144, 23};
-constexpr Rect PREF_ASSISTANT{48, 140, 144, 23};
+constexpr Rect PREF_VOICE{48, 68, 144, 22};
+constexpr Rect PREF_JOKES{48, 94, 144, 22};
+constexpr Rect PREF_ASSISTANT{48, 120, 144, 22};
+constexpr Rect PREF_RADAR_NAV{48, 146, 144, 22};
 constexpr Rect VIEW_BACK{74, 178, 92, 24};
 constexpr Rect ACTION_NEXT{43, 166, 46, 23};
 constexpr Rect ACTION_LISTEN{94, 166, 52, 23};
@@ -352,6 +353,7 @@ String ai_status = "LOCAL";
 bool trash_jokes = true;
 bool open_assistant = true;
 bool male_voice = false;
+bool radar_nav_auto_hide = true;
 constexpr int VOICE_HISTORY_SIZE = 8;
 struct VoiceTurn {
   String question;
@@ -389,6 +391,8 @@ int radar_touch_y = 0;
 float radar_touch_lat = 0;
 float radar_touch_lon = 0;
 double radar_touch_scale = 0;
+constexpr uint32_t RADAR_NAV_IDLE_MS = 8000;
+uint32_t radar_nav_activity_ms = 0;
 constexpr int NAV_X = 33;
 constexpr int NAV_Y = 166;
 constexpr int NAV_STEP = 35;
@@ -660,6 +664,7 @@ void loadLocalSettings() {
   trash_jokes = prefs.getBool("trash_jokes", true);
   open_assistant = prefs.getBool("open_assistant", true);
   male_voice = prefs.getBool("male_voice", false);
+  radar_nav_auto_hide = prefs.getBool("nav_auto_hide", true);
   if (prefs.getBytesLength("wifi_config") == sizeof(saved_wifi)) {
     prefs.getBytes("wifi_config", &saved_wifi, sizeof(saved_wifi));
     saved_wifi.ssid[sizeof(saved_wifi.ssid) - 1] = '\0';
@@ -2358,6 +2363,7 @@ void drawPreferences() {
   drawButton(PREF_VOICE, male_voice ? "VOIX  HOMME" : "VOIX  FEMME", true);
   drawButton(PREF_JOKES, trash_jokes ? "GAGS  TRASH" : "GAGS  DOUX", trash_jokes);
   drawButton(PREF_ASSISTANT, open_assistant ? "IA  LIBRE" : "IA  AVIATION", open_assistant);
+  drawButton(PREF_RADAR_NAV, radar_nav_auto_hide ? "BARRE  AUTO" : "BARRE  FIXE", radar_nav_auto_hide);
   drawButton(SETTINGS_CLOSE, "RETOUR");
 }
 
@@ -2563,6 +2569,11 @@ void drawWeather() {
   }
 }
 
+bool radarNavVisible(uint32_t now) {
+  return !radar_nav_auto_hide || touch_down || !radar_nav_activity_ms ||
+         now - radar_nav_activity_ms < RADAR_NAV_IDLE_MS;
+}
+
 void drawRadar() {
   drawRadarBase();
   if (selected_index < 0) drawSweep();
@@ -2587,7 +2598,9 @@ void drawRadar() {
     if (traffic_live) drawCentered("AUCUN AVION", 148, COL_TEXT);
     else if (traffic_attempted) drawCentered("TRAFIC HORS LIGNE", 148, COL_TEXT);
   }
-  drawBottomControls();
+  const uint32_t now = millis();
+  if (!radar_nav_activity_ms) radar_nav_activity_ms = now;
+  if (radarNavVisible(now)) drawBottomControls();
 }
 
 void render() {
@@ -3489,6 +3502,7 @@ void moveRadarTouch(int x, int y) {
 void releaseTouch() {
   if (!touch_down) return;
   touch_down = false;
+  radar_nav_activity_ms = millis();
   answer_dragging = false;
   if (!radar_pan_candidate) return;
   radar_pan_candidate = false;
@@ -3523,8 +3537,10 @@ void serviceTouch() {
     else if (radar_pan_candidate) moveRadarTouch(x, y);
     return;
   }
+  const bool wake_radar_nav = screen_mode == "radar" && selected_index < 0 && !radarNavVisible(now);
   touch_down = true;
   last_touch_ms = now;
+  radar_nav_activity_ms = now;
   touch_x = x;
   touch_y = y;
   ++touch_count;
@@ -3532,6 +3548,7 @@ void serviceTouch() {
     map_credit_dismissed = true;
     return;
   }
+  if (wake_radar_nav) return;
   if (showsAnswerText() && maxAnswerScroll() && ANSWER_TEXT.contains(x, y)) {
     answer_dragging = true;
     answer_drag_y = y;
@@ -3559,6 +3576,7 @@ void handleTouch(int x, int y) {
     if (PREF_VOICE.contains(x, y)) togglePreference(male_voice, "male_voice");
     else if (PREF_JOKES.contains(x, y)) togglePreference(trash_jokes, "trash_jokes");
     else if (PREF_ASSISTANT.contains(x, y)) togglePreference(open_assistant, "open_assistant");
+    else if (PREF_RADAR_NAV.contains(x, y)) togglePreference(radar_nav_auto_hide, "nav_auto_hide");
     else if (SETTINGS_CLOSE.contains(x, y)) screen_mode = "settings";
     return;
   }
