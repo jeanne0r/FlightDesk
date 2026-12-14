@@ -1100,6 +1100,34 @@ void recenterOnHome() {
   settings.lon = home.lon;
 }
 
+String toDisplayText(const String &input) {
+  static constexpr const char *replacements[][2] = {
+    {"à", "a"}, {"â", "a"}, {"ä", "a"}, {"ç", "c"}, {"é", "e"}, {"è", "e"}, {"ê", "e"}, {"ë", "e"},
+    {"î", "i"}, {"ï", "i"}, {"ô", "o"}, {"ö", "o"}, {"ù", "u"}, {"û", "u"}, {"ü", "u"},
+    {"À", "A"}, {"Ç", "C"}, {"É", "E"}, {"È", "E"}, {"Ê", "E"}, {"œ", "oe"},
+    {"Ä", "A"}, {"Ö", "O"}, {"Ü", "U"}, {"ß", "ss"}, {"á", "a"}, {"í", "i"}, {"ó", "o"}, {"ú", "u"},
+    {"ã", "a"}, {"õ", "o"}, {"ñ", "n"}, {"å", "a"}, {"ø", "o"},
+    {"Â", "A"}, {"Î", "I"}, {"Ô", "O"}, {"Û", "U"},
+    {"’", "'"}, {"–", "-"}, {"—", "-"}, {"«", "\""}, {"»", "\""},
+  };
+  String text = input;
+  for (const auto &replacement : replacements) text.replace(replacement[0], replacement[1]);
+
+  unsigned int out = 0;
+  for (unsigned int i = 0; i < text.length();) {
+    const uint8_t byte = text[i++];
+    if (byte >= 0x80) {
+      while (i < text.length() && (static_cast<uint8_t>(text[i]) & 0xC0) == 0x80) ++i;
+    } else if (byte == '\t') {
+      text.setCharAt(out++, ' ');
+    } else if (byte == '\n' || (byte >= 32 && byte <= 126)) {
+      text.setCharAt(out++, byte);
+    }
+  }
+  text.remove(out);
+  return text;
+}
+
 void drawCentered(const String &text, int y, uint16_t color, int size = 1) {
   gfx->setTextSize(size);
   gfx->setTextColor(color);
@@ -1722,10 +1750,14 @@ bool downloadJson(const String &url, JsonDocument &doc) {
 }
 
 void readAirport(char *out, size_t size, JsonVariantConst airport) {
-  const char *label = jsonString(airport["municipality"]);
-  if (!label[0]) label = jsonString(airport["iata_code"]);
-  if (!label[0]) label = jsonString(airport["icao_code"]);
-  strlcpy(out, label, size);
+  for (const char *field : {"municipality", "iata_code", "icao_code"}) {
+    String label = toDisplayText(jsonString(airport[field]));
+    label.trim();
+    if (!label.length()) continue;
+    strlcpy(out, label.c_str(), size);
+    return;
+  }
+  out[0] = '\0';
 }
 
 bool isBaselinePhoto(const uint8_t *data, size_t size) {
@@ -2238,11 +2270,12 @@ void drawPopup() {
   gfx->setTextColor(COL_GREEN);
   gfx->setTextSize(2);
   gfx->setCursor(47, 60);
-  gfx->print(a.callsign.substring(0, 9));
+  gfx->print(toDisplayText(a.callsign).substring(0, 9));
   gfx->setTextSize(1);
   gfx->setTextColor(COL_TEXT);
   gfx->setCursor(44, 87);
-  gfx->print(a.type.length() ? a.type.substring(0, 14) :
+  const String type = toDisplayText(a.type);
+  gfx->print(type.length() ? type.substring(0, 14) :
              a.icon == AircraftIcon::Helicopter ? "HELICOPTERE" : "TYPE INCONNU");
   gfx->setCursor(44, 102);
   gfx->printf("%dkm %dkm/h", (int)roundf(a.distance_km), (int)roundf(a.speed_kmh));
@@ -2250,9 +2283,11 @@ void drawPopup() {
   gfx->printf("%dm %ddeg", (int)roundf(a.altitude_m), (int)roundf(a.heading_deg));
   gfx->setTextColor(COL_TEXT);
   gfx->setCursor(47, 137);
-  gfx->print("DEP " + (flight_departure.length() ? flight_departure.substring(0, 20) : String("--")));
+  const String departure = toDisplayText(flight_departure);
+  gfx->print("DEP " + (departure.length() ? departure.substring(0, 20) : String("--")));
   gfx->setCursor(47, 150);
-  gfx->print("ARR " + (flight_arrival.length() ? flight_arrival.substring(0, 20) : String("--")));
+  const String arrival = toDisplayText(flight_arrival);
+  gfx->print("ARR " + (arrival.length() ? arrival.substring(0, 20) : String("--")));
   if (photo_ready && photo_hex == a.hex) {
     gfx->draw16bitRGBBitmap(PHOTO_PREVIEW.x, PHOTO_PREVIEW.y, photo_pixels, PHOTO_W, PHOTO_H);
     if (photo_view_ready) {
@@ -2375,7 +2410,7 @@ void drawWifiSetup() {
 
 void drawPhotoView() {
   gfx->fillScreen(COL_BG);
-  drawCentered(photo_title, 50, COL_GREEN);
+  drawCentered(toDisplayText(photo_title).substring(0, 23), 50, COL_GREEN);
   if (photo_view_ready) gfx->draw16bitRGBBitmap(CX - PHOTO_VIEW_W / 2, PHOTO_VIEW_Y, photo_view_pixels, PHOTO_VIEW_W, PHOTO_VIEW_H);
   drawButton(VIEW_BACK, "RETOUR");
 }
@@ -2385,16 +2420,7 @@ void wrapAnswer(const String &answer) {
   wrapped_answer = answer;
   answer_scroll = 0;
   answer_line_count = 0;
-  String text = answer;
-  const char *accents[] = {
-    "à", "â", "ä", "ç", "é", "è", "ê", "ë", "î", "ï", "ô", "ö", "ù", "û", "ü",
-    "À", "Ç", "É", "È", "Ê", "œ", "’", "–", "—", "«", "»",
-  };
-  const char *plain[] = {
-    "a", "a", "a", "c", "e", "e", "e", "e", "i", "i", "o", "o", "u", "u", "u",
-    "A", "C", "E", "E", "E", "oe", "'", "-", "-", "\"", "\"",
-  };
-  for (size_t i = 0; i < sizeof(accents) / sizeof(accents[0]); ++i) text.replace(accents[i], plain[i]);
+  String text = toDisplayText(answer);
   text.trim();
   while (text.length() && answer_line_count < ANSWER_MAX_LINES) {
     int cut = min(ANSWER_COLUMNS, static_cast<int>(text.length()));
@@ -2404,7 +2430,6 @@ void wrapAnswer(const String &answer) {
     } else if (cut < static_cast<int>(text.length())) {
       const int space = text.lastIndexOf(' ', cut);
       if (space > 0) cut = space;
-      else while (cut > 0 && (static_cast<uint8_t>(text[cut]) & 0xC0) == 0x80) --cut;
     }
     answer_lines[answer_line_count++] = text.substring(0, cut);
     text.remove(0, max(1, cut));
@@ -2508,7 +2533,7 @@ void drawWeather() {
       const int y = 109 + i * 15;
       gfx->setTextColor(COL_GREEN);
       gfx->setCursor(46, y);
-      gfx->print(forecast[i].date);
+      gfx->print(toDisplayText(forecast[i].date).substring(0, 5));
       gfx->setTextColor(COL_TEXT);
       gfx->setCursor(82, y);
       gfx->print(weatherLabel(forecast[i].code));
@@ -2547,7 +2572,7 @@ void drawRadar() {
   gfx->fillRoundRect(94, 19, 52, 16, 6, COL_PANEL);
   drawCentered(String(settings.range_km) + " KM", 23, COL_TEXT);
   if (following_aircraft) {
-    drawButton(RADAR_FOLLOW, tracked_visible ? "SUIVI " + tracked_callsign : "SUIVI  SIGNAL PERDU", true);
+    drawButton(RADAR_FOLLOW, tracked_visible ? "SUIVI " + toDisplayText(tracked_callsign) : "SUIVI  SIGNAL PERDU", true);
   }
   if (!aircraft_count) {
     if (traffic_live) drawCentered("AUCUN AVION", 148, COL_TEXT);

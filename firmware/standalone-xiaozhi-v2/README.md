@@ -67,6 +67,7 @@ This standalone firmware includes ArduinoOTA with hostname
 - CST816 touch handling.
 - Range menu: 20, 50, 100, 250 km.
 - Selected-aircraft popup with departure, destination and a photo when available.
+  Airport names and other API labels use plain Latin text on the screen.
   Tap the photo to enlarge it. **SUIVRE** keeps an aircraft centred and draws
   up to 96 recent positions received by ADS-B.
 - The settings screen saves display brightness, speaker volume, and LED intensity on the device.
