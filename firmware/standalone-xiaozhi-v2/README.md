@@ -104,3 +104,10 @@ network worker. RETOUR dismisses pending work and ignores late responses.
 Wait for PARLE MAINTENANT before speaking. A network call already sent can
 finish in the background before the next one starts. Check `panel_busy` and
 `firmware` under `/status` for the active screen and build family.
+
+Tap the microphone between SUIVRE and DETAILS to ask about the selected
+flight. The radar IA button uses the followed flight when applicable.
+The callsign appears above the microphone status. The request includes the
+available route, operator, aircraft data and up to four recent track points
+for the followed aircraft. Repeated microphone taps keep the conversation.
+After panning, radar questions refer to the map center instead of the home town.
