@@ -111,3 +111,8 @@ The callsign appears above the microphone status. The request includes the
 available route, operator, aircraft data and up to four recent track points
 for the followed aircraft. Repeated microphone taps keep the conversation.
 After panning, radar questions refer to the map center instead of the home town.
+
+When enabled, the LEDs breathe green at rest, pulse amber while recording,
+pulse violet during a request or audio preparation and follow playback in
+blue. The side switch and LED power setting apply in every mode. Weather
+speech uses full French labels and reads the minimum before the maximum.

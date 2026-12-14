@@ -561,6 +561,7 @@ struct PanelJob {
 std::unique_ptr<PanelJob> pending_job, active_job;
 std::atomic<uint32_t> panel_generation{0};
 std::atomic<bool> recording{false};
+std::atomic<bool> light_waiting{false};
 String panel_screen;
 void runPanelJob(PanelJob &job);
 void finishPanelJob();
@@ -1070,6 +1071,8 @@ void startConfigServer() {
     status["speech_status"] = speech_status;
     status["speech_active"] = speechActive();
     status["light_ready"] = light_ready.load();
+    status["light_mode"] = !light_enabled.load() ? "off" : light_speech_active.load() ? "speech" :
+                           recording.load() ? "listening" : light_waiting.load() ? "waiting" : "idle";
     status["light_enabled"] = light_enabled.load();
     status["light_power"] = light_power.load();
     status["light_level"] = light_output_level.load();
@@ -1275,6 +1278,16 @@ void lightTask(void *) {
         red = 3 + 18 * pulse;
         green = 12 + 102 * pulse;
         blue = 20 + 126 * pulse;
+      } else if (recording.load()) {
+        const float listen = (1.0f - cosf((now % 950) * (2.0f * PI / 950))) * 0.5f;
+        red = 48 + 60 * listen;
+        green = 17 + 33 * listen;
+        blue = 2;
+      } else if (light_waiting.load()) {
+        const float wait = (1.0f - cosf((now % 1600) * (2.0f * PI / 1600))) * 0.5f;
+        red = 18 + 39 * wait;
+        green = 5 + 8 * wait;
+        blue = 33 + 65 * wait;
       } else {
         const float breath = (1.0f - cosf((now % 3800) * (2.0f * PI / 3800))) * 0.5f;
         red = 2;
@@ -1525,9 +1538,10 @@ String localizeVaudNumbers(String text) {
 String speechText(const String &text) {
   String clean = text;
   clean.replace("\n", " ");
-  clean.replace("°", " degres");
-  clean.replace("km/h", " kilometres heure");
-  clean.replace(" km", " kilometres");
+  clean.replace("°C", " degrés Celsius");
+  clean.replace("°", " degrés");
+  clean.replace("km/h", "kilomètres à l’heure");
+  clean.replace(" km", " kilomètres");
   clean.trim();
   return localizeVaudNumbers(clean);
 }
@@ -1739,6 +1753,7 @@ size_t fetchGeminiVoice(const VoiceRequest &voice, int &status_code) {
   JsonObject delivery = line["annotations"].add<JsonObject>();
   delivery["type"] = "speech_metadata";
   delivery["style"] = "Parle en français de France, avec une articulation claire et naturelle. "
+                       "Marque une brève pause entre les phrases, sans ralentir le débit. "
                        "Prononce les nombres vaudois tels qu’ils sont écrits.";
   request["response_format"]["type"] = "audio";
   request["response_format"]["mime_type"] = "audio/l16";
@@ -2656,14 +2671,33 @@ const char *weatherLabel(int code) {
   return "VARIABLE";
 }
 
+const char *spokenWeather(int code) {
+  if (code == 0) return "soleil";
+  if (code == 1 || code == 2) return "éclaircies";
+  if (code == 3) return "ciel couvert";
+  if (code == 45 || code == 48) return "brouillard";
+  if ((code >= 71 && code <= 77) || code == 85 || code == 86) return "neige";
+  if (code >= 95) return "orage";
+  if (code >= 51 && code <= 82) return "pluie";
+  return "temps variable";
+}
+
+String spokenTemperature(float degrees) {
+  const int value = lroundf(degrees);
+  return String(value < 0 ? "moins " : "") + String(abs(value)) +
+         (abs(value) > 1 ? " degrés" : " degré");
+}
+
 String weatherSpeech() {
   if (weather.code < 0) return "";
-  String summary = "Meteo actuelle: " + String(weather.temperature, 0) + " degres, " +
-                   String(weatherLabel(weather.code)) + ". Vent " + String(weather.wind, 0) +
-                   " kilometres heure. ";
+  String summary = String("Actuellement, ") + spokenWeather(weather.code) + ", " +
+                   spokenTemperature(weather.temperature) + ". Vent à " + String(weather.wind, 0) +
+                   " kilomètres à l’heure. ";
   for (int i = 0; i < weather.count; ++i) {
-    summary += weather.days[i].date + ": " + String(weatherLabel(weather.days[i].code)) + ", " +
-               String(weather.days[i].high, 0) + " a " + String(weather.days[i].low, 0) + " degres. ";
+    const auto &day = weather.days[i];
+    summary += i == 0 ? "Demain" : i == 1 ? "Après-demain" : "Dans trois jours";
+    summary += String(", ") + spokenWeather(day.code) + ", de " + spokenTemperature(day.low) +
+               " à " + spokenTemperature(day.high) + ". ";
   }
   return summary;
 }
@@ -3441,7 +3475,8 @@ String recordVoicePcmBase64(String &ai_status, uint32_t id) {
   while (offset < pcm_size && panel_generation.load() == id && millis() - started < VOICE_RECORD_MS + 500) {
     size_t want = min((size_t)1024, pcm_size - offset);
     bytes_read = 0;
-    if (i2s_read(I2S_MIC_PORT, pcm + offset, want, &bytes_read, pdMS_TO_TICKS(150)) != ESP_OK) break;
+    if (i2s_read(I2S_MIC_PORT, pcm + offset, want, &bytes_read, pdMS_TO_TICKS(150)) != ESP_OK ||
+        !bytes_read) break;
     offset += bytes_read;
     yield();
   }
@@ -4065,6 +4100,7 @@ void loop() {
   serviceDownloadResult();
   servicePanelJob();
   servicePendingSpeech();
+  light_waiting = panel_screen.length() != 0 || speech_preparing;
   const uint32_t now = millis();
   if (redraw_speech || ((!speech_decoder || answer_redraw) && now - last_frame_ms > FRAME_INTERVAL_MS)) {
     redraw_speech = false;
