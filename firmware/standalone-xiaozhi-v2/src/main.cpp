@@ -2920,11 +2920,15 @@ String askGemini(bool selected_only) {
     ai_status = "IA KO: WIFI";
     return "Wi-Fi non connecte.";
   }
+  if (!ensureTlsClock()) {
+    ai_status = "IA KO: HORLOGE";
+    return "Horloge indisponible pour la connexion sécurisée à Gemini.";
+  }
   String context = localAI(selected_only);
   ai_status = "GEMINI...";
   String prompt = "Reponds en francais en maximum 2 phrases pour un petit ecran radar. Donnees: " + context;
   WiFiClientSecure client;
-  client.setInsecure();
+  client.setCACert(kGoogleRoots);
   HTTPClient http;
   http.setTimeout(6000);
   String url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent";
@@ -3349,6 +3353,11 @@ String askGeminiVoice(bool selected_only) {
     ai_busy = false;
     return "Wi-Fi non connecte.";
   }
+  if (!ensureTlsClock()) {
+    ai_status = "IA KO: HORLOGE";
+    ai_busy = false;
+    return "Horloge indisponible pour la connexion sécurisée à Gemini.";
+  }
   ai_status = "PARLE MAINTENANT";
   screen_mode = "ai";
   render();
@@ -3372,7 +3381,7 @@ String askGeminiVoice(bool selected_only) {
     return "Pas assez de mémoire pour envoyer la question.";
   }
   WiFiClientSecure client;
-  client.setInsecure();
+  client.setCACert(kGoogleRoots);
   HTTPClient http;
   http.setTimeout(12000);
   String url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent";
