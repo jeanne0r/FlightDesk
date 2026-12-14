@@ -78,7 +78,8 @@ This standalone firmware includes ArduinoOTA with hostname
 - **DÉTAILS** on an aircraft opens two Gemini anecdotes; **ENCORE** requests more.
 - **GAG NUL** in the menu generates a new aviation joke and rejects text repeats
   from the last 128 jokes, including across reboots.
-- **MÉTÉO** shows current conditions and a three-day forecast from Open-Meteo.
+- **MÉTÉO** shows whole-degree temperatures, current conditions and a three-day
+  forecast from Open-Meteo with daily highs, lows and rain probability.
 - Gemini voice assistant for nearby traffic.
 - **ÉCOUTER / STOP** reads the assistant reply, anecdotes, jokes and a compact
   weather forecast through the Xiaozhi speaker. Audio is downloaded before playback.

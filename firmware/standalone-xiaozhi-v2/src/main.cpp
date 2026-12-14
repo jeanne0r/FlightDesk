@@ -2502,7 +2502,8 @@ void drawVoicePanel(const char *title, const String &request_status, const Strin
 
 const char *weatherLabel(int code) {
   if (code == 0) return "SOLEIL";
-  if (code <= 3) return "NUAGES";
+  if (code == 1 || code == 2) return "ECLAIRC.";
+  if (code == 3) return "COUVERT";
   if (code == 45 || code == 48) return "BROUILL.";
   if ((code >= 71 && code <= 77) || code == 85 || code == 86) return "NEIGE";
   if (code >= 95) return "ORAGE";
@@ -2526,21 +2527,29 @@ void drawWeather() {
   drawPanel();
   drawCentered("METEO", 59, COL_GREEN);
   if (weather_code >= 0) {
-    drawCentered(String(weather_temperature, 1) + " C  " + weatherLabel(weather_code), 76, COL_TEXT);
+    // Arduino_GFX's built-in 6x8 font has a degree glyph at byte 0xF8.
+    constexpr char degree = '\xF8';
+    drawCentered(String(lroundf(weather_temperature)) + " " + degree + "C  " + weatherLabel(weather_code), 76, COL_TEXT);
     drawCentered("Hum " + String(weather_humidity) + "%  Vent " + String(weather_wind, 0) + " km/h", 90, COL_DIM);
     gfx->setTextSize(1);
+    gfx->setTextColor(COL_DIM);
+    gfx->setCursor(175, 102);
+    gfx->print("PLUIE");
     for (int i = 0; i < forecast_count; ++i) {
-      const int y = 109 + i * 15;
+      const int y = 114 + i * 13;
       gfx->setTextColor(COL_GREEN);
-      gfx->setCursor(46, y);
+      gfx->setCursor(42, y);
       gfx->print(toDisplayText(forecast[i].date).substring(0, 5));
       gfx->setTextColor(COL_TEXT);
-      gfx->setCursor(82, y);
+      gfx->setCursor(74, y);
       gfx->print(weatherLabel(forecast[i].code));
-      gfx->setCursor(135, y);
-      gfx->printf("%.0f/%.0f", forecast[i].high, forecast[i].low);
-      gfx->setCursor(170, y);
-      gfx->printf("%d%%", forecast[i].rain);
+      const String temperatures = String(lroundf(forecast[i].high)) + degree + "/" +
+                                  String(lroundf(forecast[i].low)) + degree;
+      gfx->setCursor(178 - 6 * static_cast<int>(temperatures.length()), y);
+      gfx->print(temperatures);
+      const String rain = String(forecast[i].rain) + "%";
+      gfx->setCursor(205 - 6 * static_cast<int>(rain.length()), y);
+      gfx->print(rain);
     }
     drawCentered("Open-Meteo", 154, COL_DIM);
   } else {
