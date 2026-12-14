@@ -412,7 +412,7 @@ constexpr int NAV_WIDTH = 34;
 constexpr int NAV_HEIGHT = 23;
 constexpr const char *NAV_LABELS[] = {"HOME", "REGL", "IA", "GAG", "METEO"};
 
-enum class DownloadKind : uint8_t { Tile, Traffic, Details, Speech, Voice, Postal };
+enum class DownloadKind : uint8_t { Tile, Traffic, Details, Speech, Voice, Postal, Panel };
 struct VoiceRequest {
   String text;
   String api_key;
@@ -489,7 +489,7 @@ int voice_http_code = 0;
 String pending_speech_text;
 bool redraw_speech = false;
 String speech_status = "PRET";
-bool ai_busy = false;
+
 String gemini_key;
 Aircraft anecdote_aircraft;
 String anecdote_answer;
@@ -536,13 +536,37 @@ struct ForecastDay {
   float low = 0;
   int rain = 0;
 };
-ForecastDay forecast[3];
-int forecast_count = 0;
-float weather_temperature = 0;
-float weather_wind = 0;
-int weather_humidity = 0;
-int weather_code = -1;
-String weather_status;
+struct Weather {
+  ForecastDay days[3];
+  int count = 0;
+  float temperature = 0, wind = 0;
+  int humidity = 0, code = -1;
+  String status;
+};
+Weather weather;
+
+enum class PanelKind { Weather, Joke, Anecdotes, Assistant };
+struct PanelJob {
+  PanelKind kind;
+  String key, prompt, answer, status, question;
+  Weather forecast;
+  bool rough = false, unrestricted = false;
+  int turns = 0;
+  uint32_t id = 0;
+};
+// Only the worker accesses active_job between queue send and result receipt.
+std::unique_ptr<PanelJob> pending_job, active_job;
+std::atomic<uint32_t> panel_generation{0};
+std::atomic<bool> recording{false};
+String panel_screen;
+void runPanelJob(PanelJob &job);
+void finishPanelJob();
+void cancelPanelJob() {
+  ++panel_generation;
+  panel_screen = "";
+  pending_job.reset();
+}
+
 int last_mic_peak = 0;
 int last_mic_rms = 0;
 
@@ -992,6 +1016,8 @@ void startConfigServer() {
     status["voice_turns"] = voice_turn_count;
     status["voice_context_turns"] = voice_context_turns;
     status["mode"] = screen_mode;
+    status["panel_busy"] = panel_screen.length() != 0;
+    status["firmware"] = "ball-v3-polish";
     status["postal"] = settings.postal;
     status["place"] = settings.place;
     status["home_lat"] = home.lat;
@@ -1036,8 +1062,8 @@ void startConfigServer() {
     status["answer_scroll_line"] = showsAnswerText() ? answer_scroll / ANSWER_LINE_HEIGHT : 0;
     status["answer_max_scroll_line"] = showsAnswerText() ? maxAnswerScroll() / ANSWER_LINE_HEIGHT : 0;
     status["joke_unique_count"] = joke_fingerprint_used;
-    status["weather_status"] = weather_status;
-    status["forecast_count"] = forecast_count;
+    status["weather_status"] = weather.status;
+    status["forecast_count"] = weather.count;
     status["speech_status"] = speech_status;
     status["speech_active"] = speechActive();
     status["light_ready"] = light_ready.load();
@@ -1857,7 +1883,9 @@ void downloadTask(void *) {
   for (;;) {
     if (xQueueReceive(download_requests, &request, portMAX_DELAY) != pdPASS) continue;
     DownloadResult result{request, 0, 0, {}, {}, 0};
-    if (request.kind == DownloadKind::Voice) {
+    if (request.kind == DownloadKind::Panel) {
+      if (request.generation == panel_generation.load()) runPanelJob(*active_job);
+    } else if (request.kind == DownloadKind::Voice) {
       std::unique_ptr<VoiceRequest> voice(request.voice);
       result.request.voice = nullptr;
       result.length = fetchGeminiVoice(*voice, result.http_code);
@@ -1877,6 +1905,60 @@ bool queueDownload(const DownloadRequest &request) {
   if (download_pending || !download_requests) return false;
   download_pending = xQueueSend(download_requests, &request, 0) == pdPASS;
   return download_pending;
+}
+
+void setPanelStatus(const String &message) {
+  if (screen_mode == "ai") ai_status = message;
+  else if (screen_mode == "weather") weather.status = message;
+  else if (screen_mode == "joke") joke_status = message;
+  else if (screen_mode == "anecdotes") anecdote_status = message;
+}
+
+PanelJob *preparePanelJob(PanelKind kind) {
+  cancelPanelJob();
+  if (!download_requests || WiFi.status() != WL_CONNECTED) {
+    setPanelStatus(download_requests ? "WIFI HORS LIGNE" : "RESEAU INDISPONIBLE");
+    return nullptr;
+  }
+  pending_job.reset(new (std::nothrow) PanelJob);
+  if (!pending_job) {
+    setPanelStatus("MEMOIRE INSUFFISANTE");
+    return nullptr;
+  }
+  panel_screen = screen_mode;
+  pending_job->id = panel_generation.load();
+  pending_job->kind = kind;
+  if (kind != PanelKind::Weather) pending_job->key = gemini_key;
+  setPanelStatus("EN ATTENTE...");
+  return pending_job.get();
+}
+
+void servicePanelJob() {
+  if (!panel_screen.length()) return;
+  if (panel_screen != screen_mode) {
+    cancelPanelJob();
+    return;
+  }
+  if (!pending_job) {
+    if (screen_mode == "ai") {
+      const char *state = recording.load() ? "PARLE MAINTENANT" : "GEMINI...";
+      if (ai_status != state) ai_status = state;
+    }
+    return;
+  }
+  if (download_pending) return;
+  if (pending_job->kind == PanelKind::Assistant && !configureAudioCodecRate(audio_driver::RATE_16K)) {
+    setPanelStatus("MIC KO: CODEC");
+    cancelPanelJob();
+    return;
+  }
+  DownloadRequest request{DownloadKind::Panel, pending_job->id, 0, {}};
+  active_job = std::move(pending_job);
+  if (!queueDownload(request)) {
+    pending_job = std::move(active_job);
+    return;
+  }
+  setPanelStatus(screen_mode == "weather" ? "CHARGEMENT METEO..." : "GEMINI...");
 }
 
 void serviceSelectedDetails() {
@@ -2556,13 +2638,13 @@ const char *weatherLabel(int code) {
 }
 
 String weatherSpeech() {
-  if (weather_code < 0) return "";
-  String summary = "Meteo actuelle: " + String(weather_temperature, 0) + " degres, " +
-                   String(weatherLabel(weather_code)) + ". Vent " + String(weather_wind, 0) +
+  if (weather.code < 0) return "";
+  String summary = "Meteo actuelle: " + String(weather.temperature, 0) + " degres, " +
+                   String(weatherLabel(weather.code)) + ". Vent " + String(weather.wind, 0) +
                    " kilometres heure. ";
-  for (int i = 0; i < forecast_count; ++i) {
-    summary += forecast[i].date + ": " + String(weatherLabel(forecast[i].code)) + ", " +
-               String(forecast[i].high, 0) + " a " + String(forecast[i].low, 0) + " degres. ";
+  for (int i = 0; i < weather.count; ++i) {
+    summary += weather.days[i].date + ": " + String(weatherLabel(weather.days[i].code)) + ", " +
+               String(weather.days[i].high, 0) + " a " + String(weather.days[i].low, 0) + " degres. ";
   }
   return summary;
 }
@@ -2570,34 +2652,34 @@ String weatherSpeech() {
 void drawWeather() {
   drawPanel();
   drawCentered("METEO", 59, COL_GREEN);
-  if (weather_code >= 0) {
+  if (weather.code >= 0) {
     // Arduino_GFX's built-in 6x8 font has a degree glyph at byte 0xF8.
     constexpr char degree = '\xF8';
-    drawCentered(String(lroundf(weather_temperature)) + " " + degree + "C  " + weatherLabel(weather_code), 76, COL_TEXT);
-    drawCentered("Hum " + String(weather_humidity) + "%  Vent " + String(weather_wind, 0) + " km/h", 90, COL_DIM);
+    drawCentered(String(lroundf(weather.temperature)) + " " + degree + "C  " + weatherLabel(weather.code), 76, COL_TEXT);
+    drawCentered("Hum " + String(weather.humidity) + "%  Vent " + String(weather.wind, 0) + " km/h", 90, COL_DIM);
     gfx->setTextSize(1);
     gfx->setTextColor(COL_DIM);
     gfx->setCursor(175, 102);
     gfx->print("PLUIE");
-    for (int i = 0; i < forecast_count; ++i) {
+    for (int i = 0; i < weather.count; ++i) {
       const int y = 114 + i * 13;
       gfx->setTextColor(COL_GREEN);
       gfx->setCursor(42, y);
-      gfx->print(toDisplayText(forecast[i].date).substring(0, 5));
+      gfx->print(toDisplayText(weather.days[i].date).substring(0, 5));
       gfx->setTextColor(COL_TEXT);
       gfx->setCursor(74, y);
-      gfx->print(weatherLabel(forecast[i].code));
-      const String temperatures = String(lroundf(forecast[i].high)) + degree + "/" +
-                                  String(lroundf(forecast[i].low)) + degree;
+      gfx->print(weatherLabel(weather.days[i].code));
+      const String temperatures = String(lroundf(weather.days[i].high)) + degree + "/" +
+                                  String(lroundf(weather.days[i].low)) + degree;
       gfx->setCursor(178 - 6 * static_cast<int>(temperatures.length()), y);
       gfx->print(temperatures);
-      const String rain = String(forecast[i].rain) + "%";
+      const String rain = String(weather.days[i].rain) + "%";
       gfx->setCursor(205 - 6 * static_cast<int>(rain.length()), y);
       gfx->print(rain);
     }
     drawCentered("Open-Meteo", 154, COL_DIM);
   } else {
-    drawCentered(weather_status, 108, COL_TEXT);
+    drawCentered(weather.status, 108, COL_TEXT);
   }
   drawButton(ACTION_NEXT, "MAJ");
   drawButton(ACTION_LISTEN, speechActive() ? "STOP" : "ECOUTER", speechActive());
@@ -2892,6 +2974,10 @@ void serviceDownloadResult() {
   DownloadResult result;
   if (!download_pending || xQueueReceive(download_results, &result, 0) != pdPASS) return;
   download_pending = false;
+  if (result.request.kind == DownloadKind::Panel) {
+    finishPanelJob();
+    return;
+  }
   if (result.request.kind == DownloadKind::Postal) {
     applyPostalLookup(result);
     return;
@@ -3018,67 +3104,8 @@ String localAI(bool selected_only) {
     aircraft[nearest].callsign + " a " + String((int)aircraft[nearest].distance_km) + " km.";
 }
 
-String askGemini(bool selected_only) {
-  String key = gemini_key;
-  if (!key.length()) {
-    ai_status = "IA KO: CLE";
-    return "Cle Gemini absente dans cette build.";
-  }
-  if (WiFi.status() != WL_CONNECTED) {
-    ai_status = "IA KO: WIFI";
-    return "Wi-Fi non connecte.";
-  }
-  if (!ensureTlsClock()) {
-    ai_status = "IA KO: HORLOGE";
-    return "Horloge indisponible pour la connexion sécurisée à Gemini.";
-  }
-  String context = localAI(selected_only);
-  ai_status = "GEMINI...";
-  String prompt = "Reponds en francais en maximum 2 phrases pour un petit ecran radar. Donnees: " + context;
-  WiFiClientSecure client;
-  client.setCACert(kGoogleRoots);
-  HTTPClient http;
-  http.setTimeout(6000);
-  String url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent";
-  http.useHTTP10(true);
-  if (!http.begin(client, url)) {
-    ai_status = "IA KO: HTTP";
-    return "API Gemini inaccessible.";
-  }
-  http.addHeader("Content-Type", "application/json");
-  http.addHeader("x-goog-api-key", key);
-  http.addHeader("Accept", "application/json");
-  http.addHeader("Accept-Encoding", "identity");
-  DynamicJsonDocument body(4096);
-  JsonArray contents = body["contents"].to<JsonArray>();
-  JsonObject content = contents.add<JsonObject>();
-  JsonArray parts = content["parts"].to<JsonArray>();
-  parts.add<JsonObject>()["text"] = prompt;
-  body["generationConfig"]["temperature"] = 0.2;
-  body["generationConfig"]["maxOutputTokens"] = 80;
-  String payload;
-  serializeJson(body, payload);
-  int code = http.POST(payload);
-  if (code != 200) {
-    http.end();
-    ai_status = code == 400 ? "IA KO: CLE/API" : "IA KO: " + String(code);
-    return "Gemini refuse la requete.";
-  }
-  String response = http.getString();
-  http.end();
-  DynamicJsonDocument answer_doc(16384);
-  DeserializationError err = deserializeJson(answer_doc, response);
-  if (err) {
-    ai_status = "IA KO: JSON";
-    return "Reponse Gemini illisible.";
-  }
-  const char *text = answer_doc["candidates"][0]["content"]["parts"][0]["text"] | "";
-  ai_status = "GEMINI";
-  return String(text);
-}
-
-String askGeminiText(const String &prompt, float temperature, int max_tokens) {
-  if (!gemini_key.length() || WiFi.status() != WL_CONNECTED) return "";
+String askGeminiText(const String &key, const String &prompt, float temperature, int max_tokens) {
+  if (!key.length() || WiFi.status() != WL_CONNECTED) return "";
   if (!ensureTlsClock()) return "";
   JsonDocument request;
   request["contents"][0]["parts"][0]["text"] = prompt;
@@ -3092,7 +3119,7 @@ String askGeminiText(const String &prompt, float temperature, int max_tokens) {
   http.setTimeout(18000);
   if (!http.begin(client, "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent")) return "";
   http.addHeader("Content-Type", "application/json");
-  http.addHeader("x-goog-api-key", gemini_key);
+  http.addHeader("x-goog-api-key", key);
   const int code = http.POST(body);
   String answer;
   if (code == HTTP_CODE_OK) {
@@ -3132,11 +3159,9 @@ void updateAnecdotes(bool more) {
   prompt += "; immatriculation: " + anecdote_aircraft.registration;
   prompt += "; compagnie: " + anecdote_aircraft.operator_name;
   if (previous_anecdote.length()) prompt += "; anecdotes deja racontees a eviter: " + previous_anecdote;
-  anecdote_answer = askGeminiText(prompt, 0.5f, 230);
-  if (anecdote_answer.length() > 230) anecdote_answer = anecdote_answer.substring(0, 230);
-  anecdote_status = anecdote_answer.length() ? "ANECDOTES GEMINI" :
-                    gemini_key.length() ? "GEMINI INDISPONIBLE" : "CLE GEMINI ABSENTE";
-  if (anecdote_answer.length()) queueSpeech(anecdote_answer);
+  if (gemini_key.length()) {
+    if (PanelJob *job = preparePanelJob(PanelKind::Anecdotes)) job->prompt = prompt;
+  }
 }
 
 constexpr const char *aviation_jokes[] = {
@@ -3167,6 +3192,8 @@ void playJoke(const String &joke, const char *source) {
   rememberJoke(joke_answer);
   queueSpeech(joke_answer);
 }
+
+void playLocalJoke();
 
 void updateJoke() {
   cancelSpeech();
@@ -3199,17 +3226,16 @@ void updateJoke() {
     prompt += topics[esp_random() % (sizeof(topics) / sizeof(topics[0]))];
     prompt += ". Si elle est déjà dans l’historique ci-dessous, choisis-en une autre. Évite ces gags :";
     for (int i = 0; i < joke_history_count; ++i) prompt += "\n- " + joke_history[i];
-    for (int attempt = 0; attempt < 2; ++attempt) {
-      const String candidate = askGeminiText(prompt, trash_jokes ? 1.05f : 0.85f, 120);
-      if (!candidate.length()) break;
-      if (candidate.length() <= 180 && !jokeWasShown(candidate)) {
-        playJoke(candidate, "gemini");
-        return;
-      }
-      prompt += "\nLa dernière proposition était trop longue ou déjà racontée. Change de situation et fais plus court.";
+    if (PanelJob *job = preparePanelJob(PanelKind::Joke)) {
+      job->prompt = prompt;
+      job->rough = trash_jokes;
+      return;
     }
   }
+  playLocalJoke();
+}
 
+void playLocalJoke() {
   const char *const *fallback = trash_jokes ? rough_jokes : aviation_jokes;
   const size_t count = trash_jokes ? sizeof(rough_jokes) / sizeof(rough_jokes[0])
                                   : sizeof(aviation_jokes) / sizeof(aviation_jokes[0]);
@@ -3227,25 +3253,30 @@ void updateJoke() {
 void updateWeather() {
   cancelSpeech();
   screen_mode = "weather";
-  weather_status = "CHARGEMENT METEO...";
-  weather_code = -1;
-  forecast_count = 0;
+  weather.status = "CHARGEMENT METEO...";
+  weather.code = -1;
+  weather.count = 0;
   render();
   if (WiFi.status() != WL_CONNECTED) {
-    weather_status = "WIFI HORS LIGNE";
+    weather.status = "WIFI HORS LIGNE";
     return;
   }
-  String url = "https://api.open-meteo.com/v1/forecast?latitude=" + String(settings.lat, 5) +
+  PanelJob *job = preparePanelJob(PanelKind::Weather);
+  if (!job) return;
+  job->prompt = "https://api.open-meteo.com/v1/forecast?latitude=" + String(settings.lat, 5) +
                "&longitude=" + String(settings.lon, 5) +
                "&current=temperature_2m,relative_humidity_2m,wind_speed_10m,weather_code"
                "&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max"
                "&timezone=auto&forecast_days=4";
+}
+
+void fetchWeather(const String &url, Weather &weather) {
   WiFiClientSecure client;
   client.setInsecure();
   HTTPClient http;
   http.setTimeout(12000);
   if (!http.begin(client, url)) {
-    weather_status = "CONNEXION IMPOSSIBLE";
+    weather.status = "CONNEXION IMPOSSIBLE";
     return;
   }
   const int code = http.GET();
@@ -3255,10 +3286,10 @@ void updateWeather() {
       JsonObject current = response["current"].as<JsonObject>();
       JsonObject daily = response["daily"].as<JsonObject>();
       if (!current.isNull() && !daily.isNull() && !current["weather_code"].isNull()) {
-        weather_temperature = current["temperature_2m"].as<float>();
-        weather_humidity = current["relative_humidity_2m"].as<int>();
-        weather_wind = current["wind_speed_10m"].as<float>();
-        weather_code = current["weather_code"].as<int>();
+        weather.temperature = current["temperature_2m"].as<float>();
+        weather.humidity = current["relative_humidity_2m"].as<int>();
+        weather.wind = current["wind_speed_10m"].as<float>();
+        weather.code = current["weather_code"].as<int>();
         JsonArray dates = daily["time"].as<JsonArray>();
         JsonArray codes = daily["weather_code"].as<JsonArray>();
         JsonArray highs = daily["temperature_2m_max"].as<JsonArray>();
@@ -3269,7 +3300,7 @@ void updateWeather() {
             if (i >= dates.size() || i >= codes.size() || i >= highs.size() || i >= lows.size() || i >= rain.size()) break;
             const char *date = dates[i] | "";
             if (strlen(date) != 10 || codes[i].isNull() || highs[i].isNull() || lows[i].isNull() || rain[i].isNull()) break;
-            ForecastDay &day = forecast[forecast_count++];
+            ForecastDay &day = weather.days[weather.count++];
             day.date = String(date).substring(8, 10) + "/" + String(date).substring(5, 7);
             day.code = codes[i].as<int>();
             day.high = highs[i].as<float>();
@@ -3277,21 +3308,16 @@ void updateWeather() {
             day.rain = rain[i].as<int>();
           }
         }
-        weather_status = forecast_count == 3 ? "METEO ACTUALISEE" : "PREVISIONS INCOMPLETES";
+        weather.status = weather.count == 3 ? "METEO ACTUALISEE" : "PREVISIONS INCOMPLETES";
       }
     }
   }
   http.end();
-  if (weather_code < 0) weather_status = "METEO INDISPONIBLE";
-  Serial.printf("[METEO] HTTP=%d jours=%d\n", code, forecast_count);
+  if (weather.code < 0) weather.status = "METEO INDISPONIBLE";
+  Serial.printf("[METEO] HTTP=%d jours=%d\n", code, weather.count);
 }
 
-String recordVoicePcmBase64() {
-  stopSpeech();
-  if (!configureAudioCodecRate(audio_driver::RATE_16K)) {
-    ai_status = "MIC KO: CODEC";
-    return "";
-  }
+String recordVoicePcmBase64(String &ai_status, uint32_t id) {
   const size_t pcm_size = (VOICE_SAMPLE_RATE * VOICE_RECORD_MS / 1000) * 2;
   const size_t b64_size = ((pcm_size + 2) / 3) * 4;
   if (!psramFound() && ESP.getFreeHeap() < (int)(pcm_size + b64_size + 15000)) {
@@ -3350,7 +3376,9 @@ String recordVoicePcmBase64() {
   }
 
   size_t offset = 0;
-  while (offset < pcm_size) {
+  recording = true;
+  const uint32_t started = millis();
+  while (offset < pcm_size && panel_generation.load() == id && millis() - started < VOICE_RECORD_MS + 500) {
     size_t want = min((size_t)1024, pcm_size - offset);
     bytes_read = 0;
     if (i2s_read(I2S_MIC_PORT, pcm + offset, want, &bytes_read, pdMS_TO_TICKS(150)) != ESP_OK) break;
@@ -3358,6 +3386,8 @@ String recordVoicePcmBase64() {
     yield();
   }
   i2s_driver_uninstall(I2S_MIC_PORT);
+  recording = false;
+  if (panel_generation.load() != id) { free(pcm); return ""; }
   if (offset < pcm_size) memset(pcm + offset, 0, pcm_size - offset);
 
   int16_t *samples = (int16_t *)pcm;
@@ -3407,7 +3437,7 @@ void rememberVoiceTurn(const String &question, const String &answer) {
   voice_history[voice_turn_count++] = {question, answer};
 }
 
-String buildVoiceRequest(const String &audio, const String &radar, int count) {
+String buildVoiceRequest(const String &audio, const String &radar, int count, bool open_assistant) {
   String instruction =
     "Tu es FlightDesk, assistant vocal francophone. Poursuis la discussion en tenant compte "
     "des questions et reponses precedentes. Comprends les relances et les references sans redemander "
@@ -3447,45 +3477,19 @@ String buildVoiceRequest(const String &audio, const String &radar, int count) {
   return payload;
 }
 
-String askGeminiVoice(bool selected_only) {
-  if (ai_busy) return "IA deja en cours.";
-  ai_busy = true;
-  String key = gemini_key;
-  if (!key.length()) {
-    ai_status = "IA KO: CLE";
-    ai_busy = false;
-    return "Cle Gemini absente dans cette build.";
-  }
-  if (WiFi.status() != WL_CONNECTED) {
-    ai_status = "IA KO: WIFI";
-    ai_busy = false;
-    return "Wi-Fi non connecte.";
-  }
+String askGeminiVoice(PanelJob &job) {
+  String &ai_status = job.status;
+  String audio_b64 = recordVoicePcmBase64(ai_status, job.id);
+  if (!audio_b64.length() || job.id != panel_generation.load()) return "";
   if (!ensureTlsClock()) {
     ai_status = "IA KO: HORLOGE";
-    ai_busy = false;
-    return "Horloge indisponible pour la connexion sécurisée à Gemini.";
+    return "";
   }
-  ai_status = "PARLE MAINTENANT";
-  screen_mode = "ai";
-  render();
-  delay(350);
-  String audio_b64 = recordVoicePcmBase64();
-  if (!audio_b64.length()) {
-    ai_busy = false;
-    return ai_status.length() ? ai_status : "Micro indisponible.";
-  }
-
-  ai_status = "GEMINI...";
-  render();
-
-  const String context = localAI(selected_only);
-  const int context_turns = voice_turn_count;
-  String payload = buildVoiceRequest(audio_b64, context, context_turns);
+  if (job.id != panel_generation.load()) return "";
+  String payload = buildVoiceRequest(audio_b64, job.prompt, job.turns, job.unrestricted);
   audio_b64 = "";
   if (!payload.length()) {
     ai_status = "RAM JSON KO";
-    ai_busy = false;
     return "Pas assez de mémoire pour envoyer la question.";
   }
   WiFiClientSecure client;
@@ -3496,29 +3500,26 @@ String askGeminiVoice(bool selected_only) {
   http.useHTTP10(true);
   if (!http.begin(client, url)) {
     ai_status = "IA KO: HTTP";
-    ai_busy = false;
     return "API Gemini inaccessible.";
   }
   http.addHeader("Content-Type", "application/json");
-  http.addHeader("x-goog-api-key", key);
+  http.addHeader("x-goog-api-key", job.key);
   http.addHeader("Accept", "application/json");
   http.addHeader("Accept-Encoding", "identity");
-  voice_context_turns = context_turns;
+  if (job.id != panel_generation.load()) { http.end(); return ""; }
   int code = http.POST(payload);
   payload = "";
   if (code != 200) {
     http.end();
     ai_status = "IA KO: " + String(code);
-    ai_busy = false;
     return "Gemini refuse l'audio.";
   }
   String response = http.getString();
   http.end();
-  DynamicJsonDocument answer_doc(24576);
+  JsonDocument answer_doc;
   DeserializationError err = deserializeJson(answer_doc, response);
   if (err) {
     ai_status = "IA KO: JSON";
-    ai_busy = false;
     return "Reponse Gemini audio illisible.";
   }
   String structured;
@@ -3526,7 +3527,6 @@ String askGeminiVoice(bool selected_only) {
     if (!(part["thought"] | false)) structured += jsonString(part["text"]);
   }
   JsonDocument reply;
-  ai_busy = false;
   if (deserializeJson(reply, structured)) {
     ai_status = "IA KO: REPONSE";
     return "Je n’ai pas pu lire la réponse.";
@@ -3537,8 +3537,66 @@ String askGeminiVoice(bool selected_only) {
   answer.trim();
   ai_status = "GEMINI";
   if (!answer.length()) return "Je n’ai pas compris. Répète, s’il te plaît.";
-  if (question.length()) rememberVoiceTurn(question, answer);
+  job.question = question;
   return answer;
+}
+
+void runPanelJob(PanelJob &job) {
+  switch (job.kind) {
+    case PanelKind::Weather:
+      fetchWeather(job.prompt, job.forecast);
+      break;
+    case PanelKind::Assistant:
+      job.answer = askGeminiVoice(job);
+      break;
+    case PanelKind::Anecdotes:
+      job.answer = askGeminiText(job.key, job.prompt, 0.5f, 230);
+      if (job.answer.length() > 230) {
+        unsigned int cut = 230;
+        while (cut && (uint8_t(job.answer[cut]) & 0xC0) == 0x80) --cut;
+        job.answer.remove(cut);
+      }
+      break;
+    case PanelKind::Joke:
+      // History is only changed on the UI task after this job returns.
+      for (int attempt = 0; attempt < 2 && job.id == panel_generation.load(); ++attempt) {
+        const String candidate = askGeminiText(job.key, job.prompt, job.rough ? 1.05f : 0.85f, 120);
+        if (!candidate.length()) break;
+        if (candidate.length() <= 180 && !jokeWasShown(candidate)) {
+          job.answer = candidate;
+          break;
+        }
+        job.prompt += "\nChange de situation et fais plus court.";
+      }
+      break;
+  }
+}
+
+void finishPanelJob() {
+  auto job = std::move(active_job);
+  if (!job || job->id != panel_generation.load() || screen_mode != panel_screen) return;
+  panel_screen = "";
+  switch (job->kind) {
+    case PanelKind::Weather:
+      weather = std::move(job->forecast);
+      break;
+    case PanelKind::Assistant:
+      ai_status = job->status;
+      ai_answer = job->answer;
+      voice_context_turns = job->turns;
+      if (job->question.length()) rememberVoiceTurn(job->question, ai_answer);
+      if (ai_answer.length()) queueSpeech(ai_answer);
+      break;
+    case PanelKind::Anecdotes:
+      anecdote_answer = job->answer;
+      anecdote_status = anecdote_answer.length() ? "ANECDOTES GEMINI" : "GEMINI INDISPONIBLE";
+      if (anecdote_answer.length()) queueSpeech(anecdote_answer);
+      break;
+    case PanelKind::Joke:
+      if (job->answer.length()) playJoke(job->answer, "gemini");
+      else playLocalJoke();
+      break;
+  }
 }
 
 void ARDUINO_ISR_ATTR onTouchInterrupt() {
@@ -3566,8 +3624,12 @@ void requestVoiceAnswer() {
   cancelSpeech();
   screen_mode = "ai";
   ai_answer = "";
-  ai_answer = askGeminiVoice(false);
-  if (ai_answer.length()) queueSpeech(ai_answer);
+  if (!gemini_key.length()) { ai_status = "IA KO: CLE"; return; }
+  if (PanelJob *job = preparePanelJob(PanelKind::Assistant)) {
+    job->prompt = localAI(false);
+    job->unrestricted = open_assistant;
+    job->turns = voice_turn_count;
+  }
 }
 
 void handleTouch(int x, int y);
@@ -3693,6 +3755,7 @@ void handleTouch(int x, int y) {
     return;
   }
   if (screen_mode == "anecdotes" || screen_mode == "joke" || screen_mode == "weather" || screen_mode == "ai") {
+    if (panel_screen.length() && !ACTION_BACK.contains(x, y)) return;
     if (showsAnswerText() && maxAnswerScroll() && (ANSWER_UP.contains(x, y) || ANSWER_DOWN.contains(x, y))) {
       scrollAnswer(answer_scroll + (ANSWER_UP.contains(x, y) ? -1 : 1) * ANSWER_VISIBLE_LINES * ANSWER_LINE_HEIGHT);
     } else if (ACTION_NEXT.contains(x, y)) {
@@ -3704,6 +3767,7 @@ void handleTouch(int x, int y) {
       toggleSpeech(screen_mode == "anecdotes" ? anecdote_answer : screen_mode == "joke" ? joke_answer :
                    screen_mode == "ai" ? ai_answer : weatherSpeech());
     } else if (ACTION_BACK.contains(x, y)) {
+      cancelPanelJob();
       cancelSpeech();
       screen_mode = "radar";
       selected_index = -1;
@@ -3930,6 +3994,7 @@ void loop() {
   expireTraffic(millis());
   serviceTouch();
   serviceDownloadResult();
+  servicePanelJob();
   servicePendingSpeech();
   const uint32_t now = millis();
   if (redraw_speech || ((!speech_decoder || answer_redraw) && now - last_frame_ms > FRAME_INTERVAL_MS)) {

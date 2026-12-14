@@ -98,3 +98,9 @@ selection uses the same position. Follow mode keeps the target centered and
 records only measured points. A late or disconnected feed shows its age in
 seconds. Individual positions expire after 45 seconds including provider
 `seen_pos` when available. `/status` reports `traffic_age_s` (-1 if unavailable).
+
+Weather, jokes, aircraft details and microphone requests share the existing
+network worker. RETOUR dismisses pending work and ignores late responses.
+Wait for PARLE MAINTENANT before speaking. A network call already sent can
+finish in the background before the next one starts. Check `panel_busy` and
+`firmware` under `/status` for the active screen and build family.
