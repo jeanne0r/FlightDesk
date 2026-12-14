@@ -4,16 +4,17 @@ This firmware is the autonomous FlightDesk target for the Xiaozhi Ball V2.
 
 It does not depend on the FlightDesk simulator/backend. The ESP32 fetches live
 traffic directly from Internet APIs, renders the round radar locally, handles
-touch locally and calls Gemini directly when a key is configured.
+touch locally and calls Gemini directly when a key is configured. The radar map
+loads tiles directly over Wi-Fi. Map data © [OpenStreetMap](https://www.openstreetmap.org/copyright), available under the ODbL.
 
-## Setup
+## Optional build-time defaults
 
 ```bash
 cd firmware/standalone-xiaozhi-v2
 cp include/secrets.example.h include/secrets.h
 ```
 
-Edit `include/secrets.h` locally:
+Use `include/secrets.h` to supply default credentials at build time:
 
 ```cpp
 #define FLIGHTDESK_WIFI_SSID "..."
@@ -22,6 +23,14 @@ Edit `include/secrets.h` locally:
 ```
 
 Do not commit `include/secrets.h`.
+
+## Configure Wi-Fi on the Ball
+
+If the Ball cannot join Wi-Fi, it displays its **FlightDesk-Ball** access point
+and a temporary password. Join that network on a phone, then open
+`http://192.168.4.1` and enter the network name and password. The Ball saves
+the network after it connects. **REGL → WI-FI** opens the same setup while the
+Ball is already connected.
 
 ## Build
 
@@ -49,21 +58,30 @@ This standalone firmware includes ArduinoOTA with hostname
 ## Current Scope
 
 - Direct Wi-Fi connection.
-- Airplanes.live traffic around a configurable Swiss postal code.
+- Live ADS-B traffic around a configurable Swiss postal code, using adsb.fi,
+  adsb.lol and Airplanes.live in that order. Traffic is polled 10 seconds after
+  each successful response. A failed cycle waits 30 seconds before retrying.
+- Radar icons distinguish helicopters and use different sizes for different
+  aircraft classes, using the aircraft type and ADS-B category.
 - Local radar rendering on GC9A01A 240x240.
 - CST816 touch handling.
 - Range menu: 20, 50, 100, 250 km.
-- Selected-aircraft popup.
+- Selected-aircraft popup with departure, destination and a photo when available.
+  Tap the photo to enlarge it. **SUIVRE** keeps an aircraft centred and draws
+  up to 96 recent positions received by ADS-B.
+- The settings screen saves display brightness, speaker volume, and LED intensity on the device.
+- **REGL → PREFS** selects a woman’s or man’s French voice, trash or mild jokes, and the assistant’s topic scope. Speech always uses Vaud numbers (septante, huitante, nonante). The male voice requires the Gemini key configured on the Ball.
+- The secondary physical button toggles the internal RGB light. It breathes at
+  rest and pulses with the speaker during voice playback.
+- Enter a four-digit Swiss postal code on the numeric keypad to change the saved radar center.
 - **DÉTAILS** on an aircraft opens two Gemini anecdotes; **ENCORE** requests more.
 - **GAG NUL** in the menu generates a new aviation joke and rejects text repeats
   from the last 128 jokes, including across reboots.
 - **MÉTÉO** shows current conditions and a three-day forecast from Open-Meteo.
 - Gemini voice assistant for nearby traffic.
 - **ÉCOUTER / STOP** reads the assistant reply, anecdotes, jokes and a compact
-  weather forecast through the Xiaozhi speaker. Long text is played in parts.
+  weather forecast through the Xiaozhi speaker. Audio is downloaded before playback.
 - Gemini key setup on `http://<xiaozhi-ip>/ai`; the key is stored on the device.
-- Local stylized green map watermark.
+- Drag the radar to move the map. **HOME** recenters it on the selected postal code.
+- A green OpenStreetMap background matched to the radar center and range.
 - ArduinoOTA for later standalone updates.
-
-Map tiles and aircraft photos are intentionally left for a second embedded pass:
-they need more careful memory/caching work than the thin-client ESPHome preview.
