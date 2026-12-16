@@ -92,7 +92,12 @@ sélection d'un vol, les favoris, le code postal, les réglages principaux et un
 réponse IA contextuelle sur le trafic.
 
 Si OpenSky est indisponible ou limité, la preview repasse automatiquement sur
-des vols de démonstration animés.
+des vols de démonstration animés. Une réponse live valide sans avion affiche
+zéro avion et conserve la source OpenSky.
+
+Avec Playwright et Chromium installés, exécuter
+`node --test simulator/tests/traffic.test.cjs` depuis la racine. Le test
+intercepte les requêtes du navigateur et utilise des données fictives.
 
 La preview locale proxifie les données trafic, les tuiles OpenStreetMap et les
 images avion via le serveur `simulator/server.py`, afin d'éviter les blocages
