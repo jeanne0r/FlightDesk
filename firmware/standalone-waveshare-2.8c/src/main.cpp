@@ -13,6 +13,8 @@
 #include <memory>
 #include <mbedtls/base64.h>
 #include <esp_system.h>
+#include <esp_attr.h>
+#include <freertos/semphr.h>
 #include "voice_response.h"
 
 #include "driver/spi_master.h"
@@ -175,6 +177,34 @@ class SpiRamJsonAllocator : public ArduinoJson::Allocator {
   }
 };
 SpiRamJsonAllocator trafficJsonAllocator;
+
+// Keep the TLS heap available for one request at a time. Map tiles release
+// the mutex between downloads so traffic and voice can make progress.
+SemaphoreHandle_t networkMutex = nullptr;
+RTC_NOINIT_ATTR uint32_t networkMarker;
+RTC_NOINIT_ATTR uint32_t networkStage;
+uint32_t previousNetworkStage = 0;
+constexpr uint32_t kNetworkMarker = 0x46444e57;
+
+enum class NetworkWork : uint32_t {
+  Idle, Traffic, MapTile, MapDecode, Enrichment, Assistant, Anecdote,
+  Joke, Weather, Speech, GeminiTest
+};
+
+class NetworkLease {
+ public:
+  explicit NetworkLease(NetworkWork work) {
+    xSemaphoreTake(networkMutex, portMAX_DELAY);
+    networkStage = static_cast<uint32_t>(work);
+  }
+  ~NetworkLease() {
+    networkStage = static_cast<uint32_t>(NetworkWork::Idle);
+    xSemaphoreGive(networkMutex);
+  }
+  NetworkLease(const NetworkLease&) = delete;
+  NetworkLease& operator=(const NetworkLease&) = delete;
+};
+
 constexpr size_t kTrafficPayloadCapacity = 512 * 1024;
 char* trafficPayloadBuffer = nullptr;
 
@@ -1037,6 +1067,7 @@ int zoomForRange(double lat, int rangeKm, int radiusPx) {
 }
 
 bool fetchTilePng(int z, int x, int y, int screenX, int screenY) {
+  NetworkLease lease(NetworkWork::MapTile);
   if (!tileBuffer || WiFi.status() != WL_CONNECTED) return false;
   const int tileCount = 1 << z;
   x = (x % tileCount + tileCount) % tileCount;
@@ -1104,6 +1135,7 @@ bool fetchTilePng(int z, int x, int y, int screenX, int screenY) {
 
   pngTileScreenX = screenX;
   pngTileScreenY = screenY;
+  networkStage = static_cast<uint32_t>(NetworkWork::MapDecode);
   if (png.openRAM(tileBuffer, total, pngDrawTile) != PNG_SUCCESS) {
     Serial.printf("[MAP] PNG decode open KO z=%d x=%d y=%d bytes=%u\n", z, x, y, static_cast<unsigned>(total));
     return false;
@@ -3868,6 +3900,8 @@ void handleStatus() {
   doc["git"] = FLIGHTDESK_GIT_REV;
   doc["uptime_s"] = millis() / 1000;
   doc["reset_reason"] = static_cast<int>(esp_reset_reason());
+  doc["previous_network_stage"] = previousNetworkStage;
+  doc["network_stage"] = networkStage;
   doc["nav_auto_hide"] = autoNav.load();
   doc["male_voice"] = maleVoice.load();
   doc["voice_http_code"] = voiceHttp.load();
@@ -4795,7 +4829,10 @@ void trafficFetchTask(void*) {
     if (trafficFetchRequested.load()) {
       trafficFetchInProgress.store(true);
       trafficFetchRequested.store(false);
-      trafficResult = fetchTraffic(trafficQuery);
+      {
+        NetworkLease lease(NetworkWork::Traffic);
+        trafficResult = fetchTraffic(trafficQuery);
+      }
       trafficResultReady.store(true);
       trafficFetchInProgress.store(false);
     }
@@ -4818,7 +4855,10 @@ void enrichTask(void*) {
     if (enrichRequested.load()) {
       enrichInProgress.store(true);
       enrichRequested.store(false);
-      enrichResult = enrichPlane(enrichRequest);
+      {
+        NetworkLease lease(NetworkWork::Enrichment);
+        enrichResult = enrichPlane(enrichRequest);
+      }
       enrichResultReady.store(true);
       enrichInProgress.store(false);
     }
@@ -4997,7 +5037,10 @@ void geminiTestTask(void*) {
     if (assistantRequested.load()) {
       assistantInProgress.store(true);
       assistantRequested.store(false);
-      fetchAssistantReply();
+      {
+        NetworkLease lease(NetworkWork::Assistant);
+        fetchAssistantReply();
+      }
       assistantResultReady.store(true);
       assistantInProgress.store(false);
     } else if (anecdoteRequested && !anecdoteInProgress) {
@@ -5005,14 +5048,20 @@ void geminiTestTask(void*) {
       anecdoteInProgress = true;
       anecdoteRequested = false;
       spokenDetail = "";
-      fetchAircraftAnecdote(plane);
+      {
+        NetworkLease lease(NetworkWork::Anecdote);
+        fetchAircraftAnecdote(plane);
+      }
       detailDone = true;
       anecdoteInProgress = false;
     } else if (jokeRequested && !jokeInProgress) {
       jokeInProgress = true;
       jokeRequested = false;
       spokenJoke = "";
-      fetchJoke();
+      {
+        NetworkLease lease(NetworkWork::Joke);
+        fetchJoke();
+      }
       if (!jokeAnswer[0]) fallbackJoke();
       jokeDone = true;
       jokeInProgress = false;
@@ -5021,16 +5070,25 @@ void geminiTestTask(void*) {
       const double lon = requestedWeatherLon;
       weatherInProgress = true;
       weatherRequested = false;
-      fetchWeather(lat, lon);
+      {
+        NetworkLease lease(NetworkWork::Weather);
+        fetchWeather(lat, lon);
+      }
       weatherInProgress = false;
     } else if (voiceState.load() == SpeechState::Queued) {
       voiceState = SpeechState::Loading;
-      fetchSpeech();
+      {
+        NetworkLease lease(NetworkWork::Speech);
+        fetchSpeech();
+      }
       voiceState = SpeechState::Complete;
     } else if (geminiTestRequested && !geminiTestInProgress) {
       geminiTestRequested = false;
       geminiTestInProgress = true;
-      testGeminiConnection();
+      {
+        NetworkLease lease(NetworkWork::GeminiTest);
+        testGeminiConnection();
+      }
       geminiTestInProgress = false;
     }
     vTaskDelay(pdMS_TO_TICKS(100));
@@ -5105,6 +5163,10 @@ void requestPlaneEnrich(int index) {
 }  // namespace
 
 void setup() {
+  if (networkMarker == kNetworkMarker) previousNetworkStage = networkStage;
+  networkMarker = kNetworkMarker;
+  networkStage = 0;
+  networkMutex = xSemaphoreCreateMutex();
   Serial.begin(115200);
   delay(2500);
 
@@ -5141,11 +5203,13 @@ void setup() {
   statusServer.on("/audio/confirm", HTTP_GET, handleAudioConfirm);
   statusServer.begin();
   initOta();
-  startTrafficTask();
-  startMapTask();
-  startEnrichTask();
-  startGeminiTask();
-  requestGeminiTest();
+  if (networkMutex) {
+    startTrafficTask();
+    startMapTask();
+    startEnrichTask();
+    startGeminiTask();
+    requestGeminiTest();
+  }
   bootMs = millis();
   navActivity = bootMs;
   if (setupPortalActive && WiFi.status() != WL_CONNECTED) appView = AppView::Settings;
