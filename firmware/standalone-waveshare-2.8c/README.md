@@ -7,42 +7,34 @@ Waveshare 2.8C, SKU 29086, avec 16 Mo de flash et 8 Mo de PSRAM.
 
 ## Interface
 
-Le radar reprend la palette verte, les cercles, le balayage, les avions, la
-carte en filigrane et la navigation du simulateur web. Les touches permettent
-de sélectionner un avion, ouvrir les pages, saisir un NPA suisse sur un clavier
-tactile, régler le rayon (20/50/100/250 km) et recentrer la carte. Le NPA et
-le rayon sont enregistrés en NVS. Les NPA hors des présélections sont résolus
-directement par le service de recherche de swisstopo.
+Le radar charge la carte OpenStreetMap et les avions en direct. Le trafic est
+actualisé environ toutes les 10 secondes. Après une panne des fournisseurs,
+la carte conserve les dernières positions et le radar attend 30 secondes avant
+le prochain essai. Un fournisseur qui indique une limitation est mis en pause.
+Entre deux relevés, les avions hors suivi avancent à l'écran selon leur cap et
+leur vitesse. Les symboles distinguent les hélicoptères et plusieurs tailles
+d'avion.
 
-La fiche avion récupère directement par Internet l'itinéraire,
-l'immatriculation, le type et une miniature. Elle interroge ADSBdb, HexDB pour
-les appareils absents d'ADSBdb et Planespotters pour les photos. Certaines
-routes ne sont pas publiées et certains appareils n'ont pas de photo. Les
-informations trouvées sont conservées lors des mises à jour du trafic et la
-sélection suit l'identifiant ICAO plutôt que la position dans la liste. Les
-photos JPEG classiques et progressives sont décodées localement, redimensionnées
-pour le cadre de la fiche et associées à l'identifiant de l'avion sélectionné.
+- Touche un avion puis **SUIVRE** pour recentrer le radar et tracer ses
+  96 dernières positions reçues. Touche le bandeau du vol pour quitter le suivi.
+  Un glissement arrête aussi le suivi. **HOME** efface le tracé et revient au NPA.
+- La fiche affiche le départ et l'arrivée lorsque connus. Touche la photo
+  pour l'agrandir. La carte et les images sont chargées par Wi-Fi.
+- **RÉGL** permet de saisir un NPA, modifier le rayon et régler la luminosité.
+  **PREFS** règle le ton des gags et le périmètre de l'assistant.
+- **DÉTAILS** et **GAG** affichent du texte que l'on peut faire défiler. Les gags
+  viennent de Gemini. Leur historique évite les répétitions et survit au redémarrage.
+- **IA → ÉCRIRE** ouvre le clavier tactile. Gemini garde les six derniers
+  échanges en mémoire pendant la session. Il utilise les nombres vaudois.
+- **MÉTÉO** affiche les conditions locales et les prévisions sur trois jours.
 
-L'ESP32 récupère le trafic directement sur Internet via adsb.fi, adsb.lol puis
-airplanes.live. Il ne dépend d'aucun serveur sur le réseau local. Les tuiles
-OpenStreetMap sont téléchargées en HTTPS et conservées en cache local LittleFS.
-Pendant un glissement, la carte suit le doigt ; les avions sont repositionnés
-au relâchement, puis le trafic est actualisé. Le trafic accepte jusqu'à 512 avions
-dans le rayon choisi et conserve les dernières données lors d'une panne temporaire
-de l'API. Les symboles avancent entre deux réponses selon leur cap et leur vitesse.
-Une carte embarquée sert de repli ; les avions de démonstration ne
-s'affichent que sans Wi-Fi. La barre du radar contient HOME, REGL, IA, GAG NUL et METEO ;
-HOME recentre la carte. La page Assistant reste une maquette limitée :
-la saisie texte et audio n'est pas encore portée. Elle permet maintenant de
-configurer une clé Gemini et de tester directement la connexion depuis l'ESP32.
-La fiche d'un avion comporte un bouton **DÉTAILS** : il demande à Gemini deux
-anecdotes courtes à partir du type et des autres données connues, puis les affiche
-sur l'écran. Le bouton **ENCORE** demande deux nouvelles anecdotes sur le même avion.
-Le menu du radar comprend aussi **GAG NUL**, qui demande une blague
-sur l'aviation à Gemini, fournit les huit dernières en contexte et rejette les
-doublons parmi les 128 dernières blagues affichées, même après redémarrage,
-et **MÉTÉO**, qui affiche les conditions actuelles et
-les prévisions des trois prochains jours au centre de la carte grâce à Open-Meteo.
+La Waveshare 2.8C dispose d'un [buzzer](https://www.waveshare.com/wiki/ESP32-S3-Touch-LCD-2.8C#Buzzer).
+La conversation est donc présentée à l'écran. Les commandes vocales, la
+lecture parlée, le volume et les effets LED RGB concernent la Xiaozhi Ball.
+
+La carte utilise les données [OpenStreetMap](https://www.openstreetmap.org/copyright),
+distribuées sous licence ODbL. Le trafic provient dans l'ordre d'[adsb.fi](https://adsb.fi/),
+d'adsb.lol et d'Airplanes.live.
 
 ## Configuration Gemini
 
@@ -86,7 +78,8 @@ pio device monitor
 
 Le portail Wi-Fi local `FlightDesk-Setup` permet aussi de configurer le réseau
 sur l'appareil. Son mot de passe apparaît sur l'écran après avoir touché
-**RÉGL → WIFI SETUP**. L'environnement `waveshare_2_8c_ota` peut ensuite servir aux
+**RÉGL → WI-FI**. Si la connexion Wi-Fi est indisponible, le portail démarre
+automatiquement. Le nouveau réseau est testé avant d’être enregistré. L'environnement `waveshare_2_8c_ota` peut ensuite servir aux
 mises à jour OTA lorsque l'appareil est joignable sur le réseau local.
 
 Pour contrôler un appareil sur le LAN sans exposer les identifiants Wi-Fi :

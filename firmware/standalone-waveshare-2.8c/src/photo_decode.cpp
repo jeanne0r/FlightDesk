@@ -58,6 +58,9 @@ bool decodePhotoJpeg(const uint8_t* data, size_t size, uint16_t* output,
   int width = 0;
   int height = 0;
   int channels = 0;
+  // Limit the decoded image before allocating memory for RGB pixels.
+  if (!stbi_info_from_memory(data, static_cast<int>(size), &width, &height, &channels) ||
+      width <= 0 || height <= 0 || static_cast<size_t>(width) * height > 1600000) return false;
   stbi_uc* pixels = stbi_load_from_memory(data, static_cast<int>(size),
                                           &width, &height, &channels, 3);
   if (!pixels) return false;

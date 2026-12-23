@@ -9,6 +9,7 @@
 #include <WiFi.h>
 #include <WiFiClientSecure.h>
 #include <Wire.h>
+#include <atomic>
 
 #include "driver/spi_master.h"
 #include "esp_heap_caps.h"
@@ -28,12 +29,17 @@
 #include "google_roots.h"
 #include "photo_decode.h"
 #include "ui_font.h"
+#include "aircraft_icon.h"
 
 namespace {
 
-constexpr const char* kBuildName = "FlightDesk Waveshare 2.8C web UI port";
+constexpr const char* kBuildName = "FlightDesk Waveshare 2.8C";
 constexpr int kWidth = 480;
 constexpr int kHeight = 480;
+constexpr uint32_t kTrafficIntervalMs = 10000;
+constexpr uint32_t kTrafficRetryMs = 30000;
+constexpr uint32_t kTrackGapMs = 90000;
+constexpr int kTrackCapacity = 96;
 
 constexpr int kI2cScl = 7;
 constexpr int kI2cSda = 15;
@@ -79,6 +85,7 @@ size_t tileBufferSize = 0;
 uint8_t* jpegBuffer = nullptr;
 size_t jpegBufferSize = 0;
 uint16_t* selectedPhotoFrame = nullptr;
+uint16_t* stagingPhotoFrame = nullptr;
 char selectedPhotoHex[8] = "";
 PNG png;
 Preferences prefs;
@@ -135,7 +142,16 @@ bool mapFetchInProgress = false;
 uint32_t lastTrafficFetchMs = 0;
 uint32_t lastTrafficAnimationMs = 0;
 bool trafficLive = false;
+uint32_t snapshotMs = 0;
+constexpr uint32_t kPositionTtl = 45000;
+std::atomic<bool> autoNav{true}, maleVoice{false};
+uint32_t navActivity = 0;
+bool wakingNav = false;
+bool navVisible(uint32_t now) {
+  return !autoNav.load() || now - navActivity < 8000;
+}
 bool trafficFetchFailed = false;
+uint32_t trafficUpdates = 0;
 int lastTrafficHttpCode = 0;
 int lastTrafficReceived = 0;
 int lastTrafficApiTotal = 0;
@@ -179,14 +195,28 @@ class TrafficPayloadStream : public Stream {
   size_t capacity_;
   size_t length_ = 0;
 };
-volatile bool trafficFetchRequested = false;
-volatile bool trafficFetchInProgress = false;
-volatile bool trafficFrameDirty = false;
+struct TrafficQuery {
+  double lat;
+  double lon;
+  int range;
+  uint32_t generation;
+  char trackedHex[8];
+};
+TrafficQuery trafficQuery = {};
+struct TrafficResult {
+  const char* provider;
+  int count;
+};
+TrafficResult trafficResult = {};
+std::atomic<bool> trafficFetchRequested{false};
+std::atomic<bool> trafficFetchInProgress{false};
+std::atomic<bool> trafficResultReady{false};
 TaskHandle_t trafficTaskHandle = nullptr;
 volatile bool mapFetchRequested = false;
 TaskHandle_t mapTaskHandle = nullptr;
-volatile int enrichRequestedPlane = -1;
-volatile bool enrichInProgress = false;
+std::atomic<bool> enrichRequested{false};
+std::atomic<bool> enrichInProgress{false};
+std::atomic<bool> enrichResultReady{false};
 TaskHandle_t enrichTaskHandle = nullptr;
 bool setupPortalActive = false;
 bool setupApStarted = false;
@@ -194,6 +224,11 @@ bool otaStarted = false;
 char storedSsid[33] = "";
 char storedPassword[65] = "";
 uint32_t wifiReconnectAtMs = 0;
+uint32_t wifiTrialStartedMs = 0;
+uint32_t wifiLostSinceMs = 0;
+char trialSsid[33] = "";
+char trialPassword[65] = "";
+const char* wifiNotice = "";
 bool dragCandidate = false;
 bool mapDragging = false;
 uint16_t touchStartX = 0;
@@ -207,12 +242,41 @@ int radarRangeKm = 50;
 constexpr int kRadarCx = 240;
 constexpr int kRadarCy = 240;
 // Keep the bright radar rim close to the round display edge.
-constexpr int kRadarRadius = 230;
-constexpr int kMapRadius = 234;
+constexpr int kRadarRadius = 235;
+constexpr int kMapRadius = 237;
 constexpr int kSweepBins = 240;
-constexpr int kSweepTrailBins = 43;
+constexpr int kSweepTrailBins = 27;
 constexpr int kPhotoW = 106;
 constexpr int kPhotoH = 70;
+constexpr int kPhotoZoomW = 336;
+constexpr int kPhotoZoomH = 224;
+uint8_t backlightPercent = 78;
+std::atomic<bool> trashJokes{true};
+std::atomic<bool> openAssistant{true};
+bool preferencesOpen = false;
+bool photoOpen = false;
+int jokeScroll = 0;
+int anecdoteScroll = 0;
+int dragTextScroll = 0;
+bool textDragging = false;
+int jokeMaxScroll = 0;
+int anecdoteMaxScroll = 0;
+int assistantScroll = 0;
+int assistantMaxScroll = 0;
+bool assistantKeyboard = false;
+bool assistantNumeric = false;
+String assistantInput;
+char assistantAnswer[800] = "";
+char assistantStatus[64] = "";
+std::atomic<bool> assistantRequested{false};
+std::atomic<bool> assistantInProgress{false};
+std::atomic<bool> assistantResultReady{false};
+String assistantQuestion;
+String assistantResult;
+const char* assistantResultStatus = "";
+constexpr const char* kAssistantLetters[] = {"AZERTYUIOP", "QSDFGHJKLM", "WXCVBN"};
+constexpr const char* kAssistantDigits[] = {"1234567890", ".,?!:;-+/%", "&@()'"};
+constexpr int kAssistantRowsY[] = {153, 197, 241};
 int pngTileScreenX = 0;
 int pngTileScreenY = 0;
 double radarLat = kHomeLat;
@@ -224,6 +288,20 @@ double homeLon = kHomeLon;
 bool postalKeyboardOpen = false;
 char postalInput[5] = "";
 char postalError[32] = "";
+
+struct TrackPoint {
+  double lat;
+  double lon;
+  bool gap;
+};
+TrackPoint trackPoints[kTrackCapacity] = {};
+int trackFirst = 0;
+int trackCount = 0;
+uint32_t trackLastSeenMs = 0;
+char trackedHex[8] = "";
+char trackedCallsign[12] = "";
+bool followingPlane = false;
+bool trackedVisible = false;
 
 struct PostalPreset {
   const char* code;
@@ -271,6 +349,7 @@ struct LivePlane {
   float trackDeg;
   uint32_t sampleMs;
   bool motionKnown;
+  AircraftIcon icon;
   double lat;
   double lon;
   char hex[8];
@@ -279,6 +358,8 @@ struct LivePlane {
   char registration[16];
   char airline[28];
   char route[36];
+  char departure[32];
+  char arrival[32];
   char photo[16];
   char photoUrl[160];
   int distanceKm;
@@ -291,6 +372,9 @@ constexpr int kMaxLivePlanes = 512;
 LivePlane* livePlanes = nullptr;
 LivePlane* fetchedPlanes = nullptr;
 int livePlaneCount = 0;
+LivePlane enrichRequest = {};
+LivePlane enrichResult = {};
+
 
 struct AnecdoteRequest {
   char hex[8];
@@ -353,6 +437,12 @@ AppView appView = AppView::Radar;
 
 const char* activeWifiSsid();
 void requestPlaneEnrich(int index);
+void copyFrenchForScreen(char* dst, size_t capacity, const char* src);
+void drawButton(int x, int y, int w, int h, const char* label, uint16_t border, uint16_t text);
+void applyBacklight();
+void submitAssistantQuestion();
+bool assistantBusy();
+void centerOnTrackedPlane(double lat, double lon);
 
 void pcaWrite(uint8_t reg, uint8_t value) {
   Wire.beginTransmission(kTca9554Address);
@@ -855,7 +945,9 @@ uint16_t radarTint(uint16_t rgb) {
   const uint8_t g = ((rgb >> 5) & 0x3F) << 2;
   const uint8_t b = (rgb & 0x1F) << 3;
   const uint8_t lum = static_cast<uint8_t>((r * 30 + g * 59 + b * 11) / 100);
-  return rgb565(2 + lum / 26, 12 + lum / 3, 6 + lum / 18);
+  const bool water = b > r + 17 && b >= g;
+  if (water) return rgb565(12 + lum * 36 / 255, 24 + lum * 65 / 255, 35 + lum * 97 / 255);
+  return rgb565(10 + lum * 53 / 255, 18 + lum * 76 / 255, 19 + lum * 69 / 255);
 }
 
 void clearMapFrame(uint16_t* target) {
@@ -1050,9 +1142,46 @@ double bearingDeg(double lat1, double lon1, double lat2, double lon2) {
   return bearing;
 }
 
+String toDisplayText(const String &input) {
+  static constexpr const char *replacements[][2] = {
+    {"à", "a"}, {"â", "a"}, {"ä", "a"}, {"ç", "c"}, {"é", "e"}, {"è", "e"}, {"ê", "e"}, {"ë", "e"},
+    {"î", "i"}, {"ï", "i"}, {"ô", "o"}, {"ö", "o"}, {"ù", "u"}, {"û", "u"}, {"ü", "u"},
+    {"À", "A"}, {"Ç", "C"}, {"É", "E"}, {"È", "E"}, {"Ê", "E"}, {"œ", "oe"},
+    {"Ä", "A"}, {"Ö", "O"}, {"Ü", "U"}, {"ß", "ss"}, {"á", "a"}, {"í", "i"}, {"ó", "o"}, {"ú", "u"},
+    {"ã", "a"}, {"õ", "o"}, {"ñ", "n"}, {"å", "a"}, {"ø", "o"},
+    {"Â", "A"}, {"Î", "I"}, {"Ô", "O"}, {"Û", "U"},
+    {"’", "'"}, {"–", "-"}, {"—", "-"}, {"«", "\""}, {"»", "\""},
+  };
+  String text = input;
+  for (const auto &replacement : replacements) text.replace(replacement[0], replacement[1]);
+
+  unsigned int out = 0;
+  for (unsigned int i = 0; i < text.length();) {
+    const uint8_t byte = text[i++];
+    if (byte >= 0x80) {
+      while (i < text.length() && (static_cast<uint8_t>(text[i]) & 0xC0) == 0x80) ++i;
+    } else if (byte == '\t') {
+      text.setCharAt(out++, ' ');
+    } else if (byte == '\n' || (byte >= 32 && byte <= 126)) {
+      text.setCharAt(out++, byte);
+    }
+  }
+  text.remove(out);
+  return text;
+}
+
 void copyClean(char* dst, size_t dstLen, const char* src, const char* fallback) {
   if (!dst || dstLen == 0) return;
   const char* value = (src && strlen(src)) ? src : fallback;
+  String normalized;
+  if (value) {
+    for (const unsigned char* c = (const unsigned char*)value; *c; ++c) {
+      if (*c < 128) continue;
+      normalized = toDisplayText(value);
+      value = normalized.c_str();
+      break;
+    }
+  }
   size_t out = 0;
   while (value && value[0] && out + 1 < dstLen) {
     const char c = *value++;
@@ -1109,7 +1238,7 @@ const RadarPlane& fallbackPlane(int index) {
 
 int aircraftCount() {
   if (trafficLive) return livePlaneCount;
-  return WiFi.status() == WL_CONNECTED ? 0 : static_cast<int>(sizeof(kPlanes) / sizeof(kPlanes[0]));
+  return 0;
 }
 
 int planeX(int index) {
@@ -1165,11 +1294,12 @@ int visibleAircraftCount() {
   return visible;
 }
 
-bool updateLivePlanePosition(LivePlane& p) {
-  const double dist = distanceKm(radarLat, radarLon, p.lat, p.lon);
-  if (dist > radarRangeKm || dist < 0.1) return false;
-  const double bearing = bearingDeg(radarLat, radarLon, p.lat, p.lon);
-  const double posR = (dist / radarRangeKm) * (kRadarRadius - 26);
+bool updateLivePlanePosition(LivePlane& p, double centerLat, double centerLon, int range,
+                             bool tracked = false) {
+  const double dist = distanceKm(centerLat, centerLon, p.lat, p.lon);
+  if (dist > range && !tracked) return false;
+  const double bearing = bearingDeg(centerLat, centerLon, p.lat, p.lon);
+  const double posR = (dist / range) * (kRadarRadius - 26);
   p.x = kRadarCx + static_cast<int>(sin(bearing * DEG_TO_RAD) * posR);
   p.y = kRadarCy - static_cast<int>(cos(bearing * DEG_TO_RAD) * posR);
   p.distanceKm = static_cast<int>(round(dist));
@@ -1181,13 +1311,21 @@ void updateLivePlanePositions() {
   int write = 0;
   for (int read = 0; read < livePlaneCount; ++read) {
     LivePlane p = livePlanes[read];
-    if (!updateLivePlanePosition(p)) continue;
+    if (!updateLivePlanePosition(p, radarLat, radarLon, radarRangeKm)) continue;
     p.screenX = p.x;
     p.screenY = p.y;
     livePlanes[write++] = p;
   }
   livePlaneCount = write;
-  if (selectedPlane >= livePlaneCount) selectedPlane = -1;
+  selectedPlane = -1;
+  if (selectedHex[0]) {
+    for (int i = 0; i < livePlaneCount; ++i) {
+      if (!strcmp(livePlanes[i].hex, selectedHex)) {
+        selectedPlane = i;
+        break;
+      }
+    }
+  }
 }
 
 void animateLivePlanePositions(uint32_t now, uint32_t stepMs) {
@@ -1197,8 +1335,8 @@ void animateLivePlanePositions(uint32_t now, uint32_t stepMs) {
     LivePlane& p = livePlanes[i];
     double lat = p.lat;
     double lon = p.lon;
-    if (p.motionKnown && p.speedKmh > 0) {
-      const uint32_t ageMs = min<uint32_t>(now - p.sampleMs, 45000);
+    if (p.motionKnown && p.speedKmh > 0 && p.speedKmh <= 1500 && !(followingPlane && !strcmp(p.hex, trackedHex))) {
+      const uint32_t ageMs = min<uint32_t>(now - p.sampleMs, kTrafficIntervalMs);
       const double travelKm = p.speedKmh * (static_cast<double>(ageMs) / 3600000.0);
       const double trackRad = p.trackDeg * DEG_TO_RAD;
       lat += cos(trackRad) * travelKm / 111.32;
@@ -1218,7 +1356,14 @@ void animateLivePlanePositions(uint32_t now, uint32_t stepMs) {
   }
 }
 
-bool fetchTrafficPayload(const char* provider, const char* url, size_t& payloadLength) {
+constexpr const char* kTrafficProviders[] = {"adsb.fi", "adsb.lol", "airplanes.live"};
+uint32_t trafficLimitedAt[3] = {};
+uint32_t trafficLimitDuration[3] = {};
+
+bool fetchTrafficPayload(int index, const char* url, size_t& payloadLength) {
+  const char* provider = kTrafficProviders[index];
+  if (millis() - trafficLimitedAt[index] < trafficLimitDuration[index]) return false;
+  trafficLimitDuration[index] = 0;
   if (!trafficPayloadBuffer) return false;
   WiFiClientSecure client;
   client.setInsecure();
@@ -1229,8 +1374,19 @@ bool fetchTrafficPayload(const char* provider, const char* url, size_t& payloadL
     Serial.printf("[TRAFFIC] %s begin KO\n", provider);
     return false;
   }
+  const char* headers[] = {"Retry-After"};
+  http.collectHeaders(headers, 1);
   const int code = http.GET();
   lastTrafficHttpCode = code;
+  if (code == 429) {
+    const String header = http.header("Retry-After");
+    const char* start = header.c_str();
+    char* end = nullptr;
+    const unsigned long seconds = strtoul(start, &end, 10);
+    trafficLimitedAt[index] = millis();
+    trafficLimitDuration[index] = seconds > 0 && end != start && !*end && *start >= '0' && *start <= '9'
+        ? static_cast<uint32_t>(min(seconds, 86400UL)) * 1000 : 60000;
+  }
   if (code != HTTP_CODE_OK) {
     Serial.printf("[TRAFFIC] %s HTTP KO code=%d\n", provider, code);
     http.end();
@@ -1251,41 +1407,27 @@ bool fetchTrafficPayload(const char* provider, const char* url, size_t& payloadL
   return true;
 }
 
-void fetchTraffic() {
-  if (!livePlanes || !fetchedPlanes) return;
-  if (WiFi.status() != WL_CONNECTED) {
-    trafficLive = false;
-    livePlaneCount = 0;
-    return;
-  }
+TrafficResult fetchTraffic(const TrafficQuery& query) {
+  if (!livePlanes || !fetchedPlanes || WiFi.status() != WL_CONNECTED) return {nullptr, 0};
 
   char url[3][144];
-  const int radiusNm = max(1, static_cast<int>(round(radarRangeKm / 1.852)));
+  const int radiusNm = max(1, static_cast<int>(ceil(query.range / 1.852)));
   snprintf(url[0], sizeof(url[0]), "https://opendata.adsb.fi/api/v3/lat/%.5f/lon/%.5f/dist/%d",
-           radarLat, radarLon, radiusNm);
+           query.lat, query.lon, radiusNm);
   snprintf(url[1], sizeof(url[1]), "https://api.adsb.lol/v2/point/%.5f/%.5f/%d",
-           radarLat, radarLon, radiusNm);
+           query.lat, query.lon, radiusNm);
   snprintf(url[2], sizeof(url[2]), "https://api.airplanes.live/v2/point/%.5f/%.5f/%d",
-           radarLat, radarLon, radiusNm);
+           query.lat, query.lon, radiusNm);
 
   size_t payloadLength = 0;
   const char* provider = nullptr;
-  const uint32_t generation = mapGeneration;
-  const double requestedLat = radarLat;
-  const double requestedLon = radarLon;
-  const int requestedRange = radarRangeKm;
-  if (fetchTrafficPayload("adsb.fi", url[0], payloadLength)) {
-    provider = "adsb.fi";
-  } else if (fetchTrafficPayload("adsb.lol", url[1], payloadLength)) {
-    provider = "adsb.lol";
-  } else if (fetchTrafficPayload("airplanes.live", url[2], payloadLength)) {
-    provider = "airplanes.live";
-  } else {
-    trafficFetchFailed = true;
-    trafficFrameDirty = true;
-    Serial.println("[TRAFFIC] all live providers KO");
-    return;
+  for (int i = 0; i < 3; ++i) {
+    if (fetchTrafficPayload(i, url[i], payloadLength)) {
+      provider = kTrafficProviders[i];
+      break;
+    }
   }
+  if (!provider) return {nullptr, 0};
 
   lastTrafficPayloadBytes = payloadLength;
   lastTrafficRawHexCount = 0;
@@ -1294,7 +1436,7 @@ void fetchTraffic() {
   }
   JsonDocument filter;
   const char* fields[] = {"lat", "lon", "track", "true_heading", "hex", "flight", "r",
-                          "t", "desc", "route", "alt_baro", "alt_geom", "gs"};
+                          "t", "desc", "category", "route", "seen_pos", "ownOp", "alt_baro", "alt_geom", "gs"};
   for (const char* field : fields) {
     filter["ac"][0][field] = true;
     filter["aircraft"][0][field] = true;
@@ -1305,42 +1447,50 @@ void fetchTraffic() {
                                               DeserializationOption::Filter(filter));
   lastTrafficJsonOverflow = doc.overflowed();
   if (err || lastTrafficJsonOverflow) {
-    trafficFetchFailed = true;
     Serial.printf("[TRAFFIC] JSON KO %s overflow=%d bytes=%u\n", err.c_str(),
                   lastTrafficJsonOverflow, static_cast<unsigned>(payloadLength));
-    return;
+    return {nullptr, 0};
   }
 
   JsonArray aircraft = doc["ac"].as<JsonArray>();
   if (aircraft.isNull()) aircraft = doc["aircraft"].as<JsonArray>();
+  if (aircraft.isNull()) return {nullptr, 0};
   lastTrafficReceived = aircraft.size();
   lastTrafficApiTotal = doc["total"] | 0;
   int count = 0;
   for (JsonObject ac : aircraft) {
-    if (count >= kMaxLivePlanes) break;
     if (!ac["lat"].is<double>() || !ac["lon"].is<double>()) continue;
-
+    if (!strcmp(ac["alt_baro"] | "", "ground")) continue;
+    const char* hex = ac["hex"] | "";
+    const bool tracked = query.trackedHex[0] && !strcmp(hex, query.trackedHex);
+    // Reserve the final slot for the followed aircraft.
+    if (!tracked && count >= kMaxLivePlanes - (query.trackedHex[0] ? 1 : 0)) continue;
     const double lat = ac["lat"].as<double>();
     const double lon = ac["lon"].as<double>();
-    LivePlane& p = fetchedPlanes[count];
+    if (!isfinite(lat) || !isfinite(lon) || fabs(lat) > 90 || fabs(lon) > 180) continue;
+    LivePlane& p = fetchedPlanes[min(count, kMaxLivePlanes - 1)];
+    p = {};
     p.lat = lat;
     p.lon = lon;
-    if (!updateLivePlanePosition(p)) continue;
-    const double bearing = bearingDeg(radarLat, radarLon, lat, lon);
+    if (!updateLivePlanePosition(p, query.lat, query.lon, query.range, tracked)) continue;
+    const double bearing = bearingDeg(query.lat, query.lon, lat, lon);
     const double heading = !ac["track"].isNull() ? ac["track"].as<double>()
                             : !ac["true_heading"].isNull() ? ac["true_heading"].as<double>()
                             : bearing;
     p.heading = static_cast<int>(round(heading)) - 90;
     p.trackDeg = static_cast<float>(heading);
-    p.sampleMs = millis();
+    const float seconds = ac["seen_pos"] | 0.0f;
+    if (!isfinite(seconds) || seconds >= kPositionTtl / 1000.0f) continue;
+    p.sampleMs = millis() - uint32_t(max(0.0f, seconds) * 1000);
     p.motionKnown = !ac["track"].isNull() || !ac["true_heading"].isNull();
     p.screenX = p.x;
     p.screenY = p.y;
     copyClean(p.hex, sizeof(p.hex), ac["hex"] | "", "");
     copyClean(p.callsign, sizeof(p.callsign), ac["flight"] | ac["r"] | ac["hex"] | "", "VOL");
     copyClean(p.type, sizeof(p.type), ac["t"] | ac["desc"] | "", "TYPE INCONNU");
+    p.icon = classifyAircraft(ac["t"] | "", ac["category"] | "", ac["desc"] | "");
     copyClean(p.registration, sizeof(p.registration), ac["r"] | "", "");
-    p.airline[0] = '\0';
+    copyClean(p.airline, sizeof(p.airline), ac["ownOp"] | "", "");
     formatRoute(p.route, sizeof(p.route), ac["route"] | "");
     copyClean(p.photo, sizeof(p.photo), "", "INFO...");
     p.photoUrl[0] = '\0';
@@ -1349,33 +1499,120 @@ void fetchTraffic() {
     p.altitudeM = static_cast<int>(round(altitudeFt * 0.3048));
     p.speedKmh = ac["gs"].isNull() ? -1 : static_cast<int>(round(ac["gs"].as<double>() * 1.852));
     p.enriched = false;
-    ++count;
+    if (count < kMaxLivePlanes) ++count;
   }
+  return {provider, count};
+}
 
-  if (generation != mapGeneration || requestedLat != radarLat || requestedLon != radarLon ||
-      requestedRange != radarRangeKm) {
+void stopFollowing(bool clearTrack = false) {
+  followingPlane = false;
+  trackedVisible = false;
+  if (clearTrack) {
+    trackFirst = 0;
+    trackCount = 0;
+    trackLastSeenMs = 0;
+    trackedHex[0] = '\0';
+    trackedCallsign[0] = '\0';
+  }
+}
+
+void recordTrackPoint(double lat, double lon) {
+  const uint32_t now = millis();
+  const bool gap = trackLastSeenMs && now - trackLastSeenMs >= kTrackGapMs;
+  trackLastSeenMs = now;
+  if (trackCount && !gap) {
+    const TrackPoint& last = trackPoints[(trackFirst + trackCount - 1) % kTrackCapacity];
+    if (distanceKm(last.lat, last.lon, lat, lon) < 0.04) return;
+  }
+  if (trackCount == kTrackCapacity) {
+    trackFirst = (trackFirst + 1) % kTrackCapacity;
+    --trackCount;
+  }
+  trackPoints[(trackFirst + trackCount++) % kTrackCapacity] = {lat, lon, gap};
+}
+
+void expireTraffic(uint32_t now) {
+  if (!trafficLive) return;
+  int kept = 0;
+  for (int i = 0; i < livePlaneCount; ++i) {
+    const LivePlane& plane = livePlanes[i];
+    if (now - plane.sampleMs >= kPositionTtl) {
+      if (followingPlane && !strcmp(plane.hex, trackedHex)) trackedVisible = false;
+      if (i == selectedPlane) {
+        selectedPlane = -1;
+        selectedHex[0] = 0;
+        photoOpen = false;
+      }
+      continue;
+    }
+    if (i == selectedPlane) selectedPlane = kept;
+    if (i != kept) livePlanes[kept] = plane;
+    ++kept;
+  }
+  livePlaneCount = kept;
+  if (now - snapshotMs >= kPositionTtl) {
+    trafficLive = false;
+    trackedVisible = false;
+  }
+}
+
+void applyTrafficResult() {
+  if (!trafficResultReady.load()) return;
+  const TrafficResult result = trafficResult;
+  if (trafficQuery.generation != mapGeneration || mapDragging ||
+      trafficQuery.range != radarRangeKm || WiFi.status() != WL_CONNECTED) {
     lastTrafficFetchMs = 0;
-    Serial.println("[TRAFFIC] obsolete response discarded after map change");
+    trafficResultReady.store(false);
+    return;
+  }
+  lastTrafficFetchMs = millis();
+  if (!result.provider) {
+    trafficFetchFailed = true;
+    trackedVisible = false;
+    trafficResultReady.store(false);
     return;
   }
 
-  // Keep downloaded details across the 20-second traffic refresh. Array order
-  // changes frequently, so the ICAO hex identifies each aircraft.
+  bool recentered = false;
+  if (followingPlane) {
+    trackedVisible = false;
+    for (int i = 0; i < result.count; ++i) {
+      const LivePlane& next = fetchedPlanes[i];
+      if (strcmp(next.hex, trackedHex)) continue;
+      trackedVisible = true;
+      recordTrackPoint(next.lat, next.lon);
+      recentered = next.lat != radarLat || next.lon != radarLon;
+      if (recentered) centerOnTrackedPlane(next.lat, next.lon);
+      break;
+    }
+  }
+  const int count = result.count;
+  const char* provider = result.provider;
+  // Retain downloaded details and smooth motion by ICAO identifier.
   for (int i = 0; i < count; ++i) {
     LivePlane& next = fetchedPlanes[i];
+    if (recentered) {
+      updateLivePlanePosition(next, radarLat, radarLon, radarRangeKm, true);
+      next.screenX = next.x;
+      next.screenY = next.y;
+    }
     if (!next.hex[0]) continue;
     for (int old = 0; old < livePlaneCount; ++old) {
       const LivePlane& previous = livePlanes[old];
       if (strcmp(next.hex, previous.hex) != 0) continue;
-      next.screenX = previous.screenX;
-      next.screenY = previous.screenY;
-      next.x = previous.x;
-      next.y = previous.y;
+      if (!recentered && !(followingPlane && !strcmp(next.hex, trackedHex))) {
+        next.screenX = previous.screenX;
+        next.screenY = previous.screenY;
+        next.x = previous.x;
+        next.y = previous.y;
+      }
       if (previous.enriched) {
         copyClean(next.type, sizeof(next.type), previous.type, next.type);
         copyClean(next.registration, sizeof(next.registration), previous.registration, next.registration);
         copyClean(next.airline, sizeof(next.airline), previous.airline, "");
         copyClean(next.route, sizeof(next.route), previous.route, next.route);
+        copyClean(next.departure, sizeof(next.departure), previous.departure, "");
+        copyClean(next.arrival, sizeof(next.arrival), previous.arrival, "");
         copyClean(next.photo, sizeof(next.photo), previous.photo, "");
         copyClean(next.photoUrl, sizeof(next.photoUrl), previous.photoUrl, "");
         next.enriched = true;
@@ -1388,6 +1625,7 @@ void fetchTraffic() {
     livePlanes[i] = fetchedPlanes[i];
   }
   livePlaneCount = count;
+  snapshotMs = millis();
   trafficLive = true;
   trafficFetchFailed = false;
   copyClean(lastTrafficProvider, sizeof(lastTrafficProvider), provider, "");
@@ -1400,7 +1638,8 @@ void fetchTraffic() {
       }
     }
   }
-  trafficFrameDirty = true;
+  ++trafficUpdates;
+  trafficResultReady.store(false);
   Serial.printf("[TRAFFIC] %d/%d avion(s) live via %s, %d bytes\n", livePlaneCount,
                 lastTrafficReceived, provider, lastTrafficPayloadBytes);
 }
@@ -1433,72 +1672,60 @@ bool httpsGetJson(const char* url, JsonDocument& doc) {
   return !error;
 }
 
-void clearSelectedPhoto(uint16_t color = rgb565(5, 28, 22)) {
-  if (!selectedPhotoFrame) return;
+void clearSelectedPhoto() {
   selectedPhotoHex[0] = '\0';
-  for (int i = 0; i < kPhotoW * kPhotoH; ++i) {
-    selectedPhotoFrame[i] = color;
+  photoOpen = false;
+}
+
+bool selectedPhotoReady() {
+  return selectedPhotoFrame && selectedHex[0] && !strcmp(selectedPhotoHex, selectedHex);
+}
+
+String photoResizeUrl(const char* source) {
+  String result = "https://wsrv.nl/?w=640&h=426&fit=inside&output=jpg&q=90&url=";
+  const char* hexDigits = "0123456789ABCDEF";
+  for (auto p = reinterpret_cast<const unsigned char*>(source); *p; ++p) {
+    if (isalnum(*p) || *p == '-' || *p == '_' || *p == '.' || *p == '~') result += static_cast<char>(*p);
+    else {
+      result += '%';
+      result += hexDigits[*p >> 4];
+      result += hexDigits[*p & 15];
+    }
   }
+  return result;
 }
 
 bool downloadSelectedPhoto(const char* url) {
-  if (!url || !strlen(url) || !jpegBuffer || !selectedPhotoFrame || WiFi.status() != WL_CONNECTED) {
-    copyClean(lastPhotoStatus, sizeof(lastPhotoStatus), "conditions KO", "");
-    return false;
-  }
-  WiFiClient plainClient;
-  WiFiClientSecure secureClient;
-  secureClient.setInsecure();
-  WiFiClient& client = strncmp(url, "http://", 7) == 0
-                           ? static_cast<WiFiClient&>(plainClient)
-                           : static_cast<WiFiClient&>(secureClient);
+  if (!url || !*url || !jpegBuffer || !stagingPhotoFrame || WiFi.status() != WL_CONNECTED) return false;
+  String httpsUrl = url;
+  if (httpsUrl.startsWith("http://")) httpsUrl = "https://" + httpsUrl.substring(7);
+  if (!httpsUrl.startsWith("https://")) return false;
+  WiFiClientSecure client;
+  client.setInsecure();
   HTTPClient http;
-  http.setUserAgent("FlightDesk/0.2 (https://github.com/jeanne0r/FlightDesk)");
+  http.setUserAgent("FlightDesk/0.3 (https://github.com/jeanne0r/FlightDesk)");
   http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
   http.setTimeout(5500);
-  if (!http.begin(client, url)) {
-    copyClean(lastPhotoStatus, sizeof(lastPhotoStatus), "begin KO", "");
-    return false;
-  }
+  if (!http.begin(client, httpsUrl)) return false;
   const int code = http.GET();
   lastPhotoHttpCode = code;
-  if (code != HTTP_CODE_OK) {
-    snprintf(lastPhotoStatus, sizeof(lastPhotoStatus), "HTTP %d", code);
-    http.end();
-    return false;
-  }
-  WiFiClient* stream = http.getStreamPtr();
-  const int contentLength = http.getSize();
-  size_t total = 0;
-  const uint32_t started = millis();
-  while (total < jpegBufferSize && millis() - started < 7000) {
-    const size_t available = stream->available();
-    if (available == 0) {
-      if (contentLength > 0 && total >= static_cast<size_t>(contentLength)) break;
-      if (total > 0 && !stream->connected()) break;
-      vTaskDelay(pdMS_TO_TICKS(1));
-      continue;
-    }
-    const size_t chunk = min(available, jpegBufferSize - total);
-    const int read = stream->readBytes(jpegBuffer + total, chunk);
-    if (read <= 0) break;
-    total += read;
-    if (contentLength > 0 && total >= static_cast<size_t>(contentLength)) break;
-  }
+  TrafficPayloadStream payload(reinterpret_cast<char*>(jpegBuffer), jpegBufferSize);
+  const int n = code == HTTP_CODE_OK && http.getSize() <= static_cast<int>(jpegBufferSize)
+      ? http.writeToStream(&payload) : -1;
   http.end();
-  if (total < 128 || total >= jpegBufferSize) {
-    snprintf(lastPhotoStatus, sizeof(lastPhotoStatus), "octets=%u attendus=%d", total, contentLength);
+  if (n < 128 || static_cast<size_t>(n) != payload.length()) {
+    snprintf(lastPhotoStatus, sizeof(lastPhotoStatus), "HTTP %d, octets=%u", code,
+             static_cast<unsigned>(payload.length()));
     return false;
   }
 
-  clearSelectedPhoto();
   int sourceWidth = 0;
   int sourceHeight = 0;
-  const bool decoded = decodePhotoJpeg(jpegBuffer, total, selectedPhotoFrame,
-                                       kPhotoW, kPhotoH, &sourceWidth, &sourceHeight);
+  const bool decoded = decodePhotoJpeg(jpegBuffer, payload.length(), stagingPhotoFrame,
+                                       kPhotoZoomW, kPhotoZoomH, &sourceWidth, &sourceHeight);
   if (decoded) {
     snprintf(lastPhotoStatus, sizeof(lastPhotoStatus), "JPEG %dx%d rendu %dx%d",
-             sourceWidth, sourceHeight, kPhotoW, kPhotoH);
+             sourceWidth, sourceHeight, kPhotoZoomW, kPhotoZoomH);
   } else {
     snprintf(lastPhotoStatus, sizeof(lastPhotoStatus), "JPEG KO: %.70s",
              photoDecodeError() ? photoDecodeError() : "inconnu");
@@ -1506,31 +1733,35 @@ bool downloadSelectedPhoto(const char* url) {
   return decoded;
 }
 
-void enrichPlane(int index) {
-  if (!trafficLive || index < 0 || index >= livePlaneCount || livePlanes[index].enriched) return;
-  LivePlane p = livePlanes[index];
+LivePlane enrichPlane(LivePlane p) {
   copyClean(p.photo, sizeof(p.photo), "", "INFO...");
   bool photoReady = false;
 
   char url[128];
   JsonDocument doc;
-  if (strlen(p.hex)) {
+  char thumbnail[160] = "";
+  if (p.hex[0]) {
     // ADSBdb can return the airframe and route in one request.
     snprintf(url, sizeof(url), "https://api.adsbdb.com/v0/aircraft/%s?callsign=%s", p.hex, p.callsign);
     if (httpsGetJson(url, doc)) {
       const char* type = doc["response"]["aircraft"]["type"].as<const char*>();
       const char* registration = doc["response"]["aircraft"]["registration"].as<const char*>();
       const char* owner = doc["response"]["aircraft"]["registered_owner"].as<const char*>();
-      const char* photo = doc["response"]["aircraft"]["url_photo_thumbnail"].as<const char*>();
-      const char* from = doc["response"]["flightroute"]["origin"]["municipality"].as<const char*>();
-      const char* to = doc["response"]["flightroute"]["destination"]["municipality"].as<const char*>();
+      const JsonVariantConst aircraft = doc["response"]["aircraft"];
+      const JsonVariantConst route = doc["response"]["flightroute"];
+      const char* photo = aircraft["url_photo"] | "";
+      const char* from = route["origin"]["municipality"] | route["origin"]["icao_code"] | "";
+      const char* to = route["destination"]["municipality"] | route["destination"]["icao_code"] | "";
+      copyClean(thumbnail, sizeof(thumbnail), aircraft["url_photo_thumbnail"] | "", "");
+      copyFrenchForScreen(p.departure, sizeof(p.departure), from);
+      copyFrenchForScreen(p.arrival, sizeof(p.arrival), to);
       const char* airline = doc["response"]["flightroute"]["airline"]["name"].as<const char*>();
       if (type && *type) copyClean(p.type, sizeof(p.type), type, p.type);
       if (registration) copyClean(p.registration, sizeof(p.registration), registration, p.registration);
       if (owner) copyClean(p.airline, sizeof(p.airline), owner, "");
       if (airline) copyClean(p.airline, sizeof(p.airline), airline, p.airline);
       if (photo && *photo) copyClean(p.photoUrl, sizeof(p.photoUrl), photo, "");
-      if (from && to) snprintf(p.route, sizeof(p.route), "%s -> %s", from, to);
+      if (*from && *to) snprintf(p.route, sizeof(p.route), "%.15s -> %.15s", p.departure, p.arrival);
     }
 
     if (strstr(p.route, "inconnus") && p.callsign[0]) {
@@ -1540,6 +1771,9 @@ void enrichPlane(int index) {
         const char* route = doc["route"].as<const char*>();
         if (route && strchr(route, '-')) {
           copyClean(p.route, sizeof(p.route), route, p.route);
+          const char* separator = strchr(route, '-');
+          if (!p.departure[0]) snprintf(p.departure, sizeof(p.departure), "%.31s", String(route).substring(0, separator - route).c_str());
+          if (!p.arrival[0]) copyClean(p.arrival, sizeof(p.arrival), strrchr(route, '-') + 1, "");
         }
       }
     }
@@ -1559,43 +1793,54 @@ void enrichPlane(int index) {
     }
 
     // Planespotters has photos for airframes with no ADSBdb record.
-    if (!p.photoUrl[0]) {
+    if (!p.photoUrl[0] && !thumbnail[0]) {
       doc.clear();
       snprintf(url, sizeof(url), "https://api.planespotters.net/pub/photos/hex/%s", p.hex);
       if (httpsGetJson(url, doc)) {
         JsonArray photos = doc["photos"].as<JsonArray>();
-        const char* photo = photos.size()
-                                ? photos[static_cast<size_t>(0)]["thumbnail"]["src"].as<const char*>()
-                                : nullptr;
-        snprintf(lastDetailStatus, sizeof(lastDetailStatus), "photos=%u url=%s", photos.size(), photo ? "oui" : "non");
-        if (photo && *photo) copyClean(p.photoUrl, sizeof(p.photoUrl), photo, "");
+        if (photos.size()) {
+          const JsonVariantConst first = photos[0];
+          copyClean(p.photoUrl, sizeof(p.photoUrl), first["thumbnail_large"]["src"] | "", "");
+          copyClean(thumbnail, sizeof(thumbnail), first["thumbnail"]["src"] | "", "");
+        }
       }
     }
     if (p.photoUrl[0]) {
-      photoReady = downloadSelectedPhoto(p.photoUrl);
-      copyClean(p.photo, sizeof(p.photo), photoReady ? "PHOTO OK" : "PHOTO KO", "PHOTO KO");
-    } else {
-      copyClean(p.photo, sizeof(p.photo), "SANS PHOTO", "SANS PHOTO");
+      photoReady = downloadSelectedPhoto(photoResizeUrl(p.photoUrl).c_str());
+      if (!photoReady) photoReady = downloadSelectedPhoto(p.photoUrl);
     }
+    if (!photoReady && thumbnail[0]) photoReady = downloadSelectedPhoto(thumbnail);
+    copyClean(p.photo, sizeof(p.photo), photoReady ? "PHOTO OK" :
+              (p.photoUrl[0] || thumbnail[0] ? "PHOTO KO" : "SANS PHOTO"), "");
   }
-
   p.enriched = true;
+  return p;
+}
+
+void applyEnrichedPlane() {
+  if (!enrichResultReady.load() || enrichInProgress.load()) return;
+  const LivePlane& p = enrichResult;
+  const bool selectionChanged = strcmp(selectedHex, p.hex) != 0;
   for (int current = 0; current < livePlaneCount; ++current) {
-    if (!p.hex[0] || strcmp(livePlanes[current].hex, p.hex) != 0) continue;
+    if (!p.hex[0] || strcmp(livePlanes[current].hex, p.hex)) continue;
     LivePlane& target = livePlanes[current];
     copyClean(target.route, sizeof(target.route), p.route, target.route);
+    copyClean(target.departure, sizeof(target.departure), p.departure, "");
+    copyClean(target.arrival, sizeof(target.arrival), p.arrival, "");
     copyClean(target.type, sizeof(target.type), p.type, target.type);
     copyClean(target.registration, sizeof(target.registration), p.registration, target.registration);
     copyClean(target.airline, sizeof(target.airline), p.airline, "");
     copyClean(target.photoUrl, sizeof(target.photoUrl), p.photoUrl, "");
     copyClean(target.photo, sizeof(target.photo), p.photo, "");
     target.enriched = true;
-    if (photoReady && selectedHex[0] && strcmp(selectedHex, p.hex) == 0) {
-      copyClean(selectedPhotoHex, sizeof(selectedPhotoHex), p.hex, "");
+    if (!strcmp(p.photo, "PHOTO OK") && !selectionChanged) {
+      std::swap(selectedPhotoFrame, stagingPhotoFrame);
+      strlcpy(selectedPhotoHex, p.hex, sizeof(selectedPhotoHex));
     }
-    Serial.printf("[DETAIL] %s route=%s photo=%s\n", p.callsign, p.route, p.photo);
     break;
   }
+  enrichResultReady.store(false);
+  if (selectionChanged && selectedPlane >= 0) requestPlaneEnrich(selectedPlane);
 }
 
 void fillRect(int x, int y, int w, int h, uint16_t color) {
@@ -1724,75 +1969,43 @@ void drawTextCentered(int cx, int y, const char* text, uint16_t color, int scale
   drawText(cx - textWidth(text, scale) / 2, y, text, color, scale);
 }
 
-void drawWrappedText(int x, int y, int maxWidth, int maxLines, const char* value, uint16_t color) {
+int drawWrappedText(int x, int y, int maxWidth, int maxLines, const char* value, uint16_t color,
+                    int firstLine = 0) {
   char line[80] = "";
   int length = 0;
   int lines = 0;
+  const auto flush = [&]() {
+    if (!length) return;
+    if (lines >= firstLine && lines < firstLine + maxLines) {
+      drawText(x, y + (lines - firstLine) * 19, line, color, 1);
+    }
+    ++lines;
+    length = 0;
+    line[0] = '\0';
+  };
   const char* cursor = value;
-  while (*cursor && lines < maxLines) {
+  while (*cursor) {
     if (*cursor == '\n') {
-      if (length) {
-        drawText(x, y + lines * 19, line, color, 1);
-        ++lines;
-        length = 0;
-        line[0] = '\0';
-      }
+      flush();
       ++cursor;
       continue;
     }
-    while (*cursor == ' ') ++cursor;
+    if (*cursor == ' ') {
+      ++cursor;
+      continue;
+    }
     char word[80];
     int wordLength = 0;
-    while (*cursor && *cursor != ' ' && *cursor != '\n') {
-      if (wordLength + 1 < static_cast<int>(sizeof(word))) word[wordLength++] = *cursor;
-      ++cursor;
-    }
+    while (*cursor && *cursor != ' ' && *cursor != '\n' && wordLength < 32) word[wordLength++] = *cursor++;
     word[wordLength] = '\0';
-    if (!wordLength) continue;
-    const int extra = length ? 1 : 0;
-    if (length && (length + extra + wordLength >= static_cast<int>(sizeof(line)) ||
-                   textWidth(line, 1) + textWidth(word, 1) + textWidth(" ", 1) > maxWidth)) {
-      drawText(x, y + lines * 19, line, color, 1);
-      ++lines;
-      length = 0;
-      line[0] = '\0';
-      if (lines >= maxLines) break;
-    }
+    if (length && (length + 1 + wordLength >= static_cast<int>(sizeof(line)) ||
+                   textWidth(line, 1) + textWidth(word, 1) + textWidth(" ", 1) > maxWidth)) flush();
     if (length) line[length++] = ' ';
-    for (int i = 0; i < wordLength && length + 1 < static_cast<int>(sizeof(line)); ++i) line[length++] = word[i];
-    line[length] = '\0';
+    memcpy(line + length, word, wordLength + 1);
+    length += wordLength;
   }
-  if (length && lines < maxLines) drawText(x, y + lines * 19, line, color, 1);
-}
-
-void drawTextOnUpperArc(int cx, int cy, int radius, const char* text, uint16_t color) {
-  const float totalWidth = static_cast<float>(textWidth(text, 0));
-  float advance = -totalWidth / 2.0f;
-  for (const unsigned char* c = reinterpret_cast<const unsigned char*>(text); *c; ++c) {
-    const int index = *c >= 32 && *c <= 126 ? *c - 32 : '?' - 32;
-    UiGlyph glyph;
-    memcpy_P(&glyph, &kUiGlyphs9[index], sizeof(glyph));
-    const float angle = (advance + glyph.advance / 2.0f) / radius;
-    const float sine = sinf(angle);
-    const float cosine = cosf(angle);
-    const float originX = cx + radius * sine;
-    const float originY = cy - radius * cosine;
-    for (int row = 0; row < glyph.height; ++row) {
-      for (int col = 0; col < glyph.width; ++col) {
-        const int pixel = row * glyph.width + col;
-        const uint8_t packed = pgm_read_byte(&kUiPixels9[glyph.offset + pixel / 2]);
-        const uint8_t level = pixel & 1 ? packed & 0x0F : packed >> 4;
-        if (!level) continue;
-        const float localX = glyph.x + col - glyph.advance / 2.0f;
-        const float localY = glyph.y + row - 5.0f;
-        const int x = static_cast<int>(roundf(originX + localX * cosine - localY * sine));
-        const int y = static_cast<int>(roundf(originY + localX * sine + localY * cosine));
-        if (level == 15) putPixel(x, y, color);
-        else blendPixel(x, y, color, level * 17);
-      }
-    }
-    advance += glyph.advance;
-  }
+  flush();
+  return max(0, lines - maxLines);
 }
 
 void drawPolyline(const int points[][2], int count, uint16_t color, int thickness = 1) {
@@ -1853,8 +2066,9 @@ void drawMapWatermark(uint16_t terrain, uint16_t forest, uint16_t road, uint16_t
 }
 
 const char* weatherCodeLabel(int code) {
-  if (code == 0) return "CIEL DEGAGE";
-  if (code <= 3) return "NUAGEUX";
+  if (code == 0) return "SOLEIL";
+  if (code == 1 || code == 2) return "ECLAIRC.";
+  if (code == 3) return "COUVERT";
   if (code == 45 || code == 48) return "BROUILLARD";
   if (code >= 51 && code <= 67) return "PLUIE";
   if (code >= 71 && code <= 77) return "NEIGE";
@@ -1862,6 +2076,29 @@ const char* weatherCodeLabel(int code) {
   if (code >= 85 && code <= 86) return "NEIGE";
   if (code >= 95) return "ORAGE";
   return "CONDITIONS VARIABLES";
+}
+
+void drawAssistantKeyboard(uint16_t green, uint16_t text) {
+  fillRoundRect(55, 87, 370, 315, 18, rgb565(8, 20, 24));
+  drawRoundRect(55, 87, 370, 315, 18, green);
+  drawTextCentered(240, 105, "ECRIRE A GEMINI", green, 2);
+  String preview = assistantInput;
+  while (preview.length() && textWidth(preview.c_str(), 1) > 314) preview.remove(0, 1);
+  drawText(83, 132, preview.length() ? preview.c_str() : "Ta question", text);
+  const auto rows = assistantNumeric ? kAssistantDigits : kAssistantLetters;
+  for (int row = 0; row < 3; ++row) {
+    const int count = strlen(rows[row]);
+    const int left = (kWidth - 34 * count) / 2;
+    for (int col = 0; col < count; ++col) {
+      const char label[] = {rows[row][col], '\0'};
+      drawButton(left + col * 34, kAssistantRowsY[row], 31, 37, label, green, text);
+    }
+  }
+  drawButton(80, 288, 58, 36, assistantNumeric ? "ABC" : "123", green, text);
+  drawButton(149, 288, 184, 36, "ESPACE", green, text);
+  drawButton(344, 288, 56, 36, "<", green, text);
+  drawButton(108, 344, 114, 33, "RETOUR", green, text);
+  drawButton(258, 344, 114, 33, "ENVOYER", green, text);
 }
 
 void drawMenuPanel(uint16_t green, uint16_t text, uint16_t panel) {
@@ -1885,6 +2122,19 @@ void drawMenuPanel(uint16_t green, uint16_t text, uint16_t panel) {
     }
     return;
   }
+  if (appView == AppView::Assistant && assistantKeyboard) {
+    drawAssistantKeyboard(green, text);
+    return;
+  }
+  if (appView == AppView::Settings && preferencesOpen) {
+    fillRoundRect(72, 96, 336, 276, 22, rgb565(8, 20, 24));
+    drawRoundRect(72, 96, 336, 276, 22, green);
+    drawTextCentered(240, 120, "PREFERENCES", green, 2);
+    drawButton(100, 175, 280, 38, trashJokes.load() ? "GAGS TRASH" : "GAGS DOUX", green, text);
+    drawButton(100, 227, 280, 38, openAssistant.load() ? "IA LIBRE" : "IA AVIATION", green, text);
+    drawButton(177, 302, 126, 34, "RETOUR", green, text);
+    return;
+  }
   blendRoundRect(72, 96, 336, 276, 22, rgb565(0, 10, 9), 232);
   drawRoundRect(72, 96, 336, 276, 22, rgb565(62, 176, 98));
   if (appView == AppView::Settings) {
@@ -1904,12 +2154,16 @@ void drawMenuPanel(uint16_t green, uint16_t text, uint16_t panel) {
       snprintf(range, sizeof(range), "%d", ranges[i]);
       drawTextCentered(x + 32, 225, range, active ? green : text, 1);
     }
-    fillRoundRect(100, 296, 128, 30, 10, rgb565(12, 26, 16));
-    drawRoundRect(100, 296, 128, 30, 10, green);
-    drawTextCentered(164, 306, "WIFI SETUP", text, 1);
-    fillRoundRect(252, 296, 112, 30, 10, rgb565(12, 26, 16));
-    drawRoundRect(252, 296, 112, 30, 10, green);
-    drawTextCentered(308, 306, "FERMER", text, 1);
+    char brightness[40];
+    snprintf(brightness, sizeof(brightness), "LUMINOSITE %u %%", backlightPercent);
+    drawTextCentered(240, 268, brightness, text, 1);
+    drawButton(100, 256, 47, 33, "-", green, text);
+    drawButton(333, 256, 47, 33, "+", green, text);
+    drawButton(192, 296, 96, 30, "PREFS", green, text);
+    fillRoundRect(100, 296, 84, 30, 10, rgb565(12, 26, 16));
+    drawRoundRect(100, 296, 84, 30, 10, green);
+    drawTextCentered(142, 306, "WI-FI", text, 1);
+    drawButton(296, 296, 84, 30, "FERMER", green, text);
     if (setupPortalActive) {
       drawTextCentered(240, 337, "FlightDesk-Setup  192.168.4.1", text, 1);
       drawTextCentered(240, 352, setupApPassword, green, 1);
@@ -1920,9 +2174,9 @@ void drawMenuPanel(uint16_t green, uint16_t text, uint16_t panel) {
   }
 
   if (appView == AppView::Joke) {
-    drawTextCentered(240, 120, "GAG NUL", green, 2);
+    drawTextCentered(240, 120, "GAG", green, 2);
     drawTextCentered(240, 152, jokeStatus, green, 1);
-    if (jokeAnswer[0]) drawWrappedText(100, 186, 280, 6, jokeAnswer, text);
+    if (jokeAnswer[0]) jokeMaxScroll = drawWrappedText(100, 183, 280, 6, jokeAnswer, text, jokeScroll);
     else if (jokeRequested || jokeInProgress) drawTextCentered(240, 220, "Recherche en cours...", text, 1);
     fillRoundRect(100, 304, 128, 36, 10, rgb565(12, 26, 16));
     drawRoundRect(100, 304, 128, 36, 10, green);
@@ -1937,12 +2191,15 @@ void drawMenuPanel(uint16_t green, uint16_t text, uint16_t panel) {
     drawTextCentered(240, 112, "METEO LOCALE", green, 2);
     if (weatherCode >= 0) {
       char line[48];
-      snprintf(line, sizeof(line), "%.1f C", weatherTemperatureC);
+      snprintf(line, sizeof(line), "%.0f C", weatherTemperatureC);
       drawTextCentered(240, 143, line, green, 2);
       drawTextCentered(240, 171, weatherCodeLabel(weatherCode), text, 1);
       snprintf(line, sizeof(line), "HUM %d %%   VENT %.0f KM/H", weatherHumidity, weatherWindKmh);
       drawTextCentered(240, 191, line, text, 0);
-      drawTextCentered(240, 213, "PREVISIONS 3 JOURS", green, 1);
+      drawText(91, 213, "DATE", green, 0);
+      drawText(138, 213, "PREVISIONS", green, 0);
+      drawText(272, 213, "MAX/MIN", green, 0);
+      drawText(355, 213, "PLUIE", green, 0);
       if (weatherForecastCount == 0) {
         drawTextCentered(240, 246, "PREVISIONS INDISPONIBLES", text, 0);
       }
@@ -1969,84 +2226,86 @@ void drawMenuPanel(uint16_t green, uint16_t text, uint16_t panel) {
     return;
   }
 
-  drawTextCentered(240, 122, "ASSISTANT IA", green, 2);
-  drawTextCentered(240, 164, geminiStatus, text, 1);
-  drawTextCentered(240, 188, "Gemini 3.5 Flash-Lite", green, 1);
-  if (setupPortalActive) {
-    drawTextCentered(240, 222, "FlightDesk-Setup", text, 1);
-    drawTextCentered(240, 241, setupApPassword, green, 1);
-    drawTextCentered(240, 260, setupApStarted ? "192.168.4.1/ai" : "AP INDISPONIBLE", text, 1);
+  drawTextCentered(240, 112, "ASSISTANT IA", green, 2);
+  drawTextCentered(240, 140, assistantStatus[0] ? assistantStatus : geminiStatus, text, 1);
+  if (assistantAnswer[0]) {
+    assistantMaxScroll = drawWrappedText(98, 170, 284, 6, assistantAnswer, text, assistantScroll);
+  } else if (setupPortalActive) {
+    drawTextCentered(240, 198, setupApStarted ? "FlightDesk-Setup  192.168.4.1/ai" : "AP INDISPONIBLE", text, 1);
+    if (setupApStarted) drawTextCentered(240, 221, setupApPassword, green, 1);
     if (WiFi.status() == WL_CONNECTED) {
-      char lanUrl[44];
-      snprintf(lanUrl, sizeof(lanUrl), "ou %s/ai", WiFi.localIP().toString().c_str());
-      drawTextCentered(240, 278, lanUrl, text, 1);
+      const String url = WiFi.localIP().toString() + "/ai";
+      drawTextCentered(240, 244, url.c_str(), text, 1);
     }
-  } else {
-    drawTextCentered(240, 241, "CONFIG ouvre le Wi-Fi local", text, 1);
   }
-  constexpr int buttonX[] = {94, 192, 290};
-  const char* labels[] = {"CONFIG", "TEST", "FERMER"};
-  for (int i = 0; i < 3; ++i) {
-    fillRoundRect(buttonX[i], 304, 92, 42, 12, rgb565(12, 26, 16));
-    drawRoundRect(buttonX[i], 304, 92, 42, 12, green);
-    drawTextCentered(buttonX[i] + 46, 317, labels[i], text, 1);
-  }
+  drawButton(94, 304, 92, 42, "CONFIG", green, text);
+  drawButton(192, 304, 92, 42, "ECRIRE", green, text);
+  drawButton(290, 304, 92, 42, "FERMER", green, text);
+}
+
+void drawButton(int x, int y, int w, int h, const char* label, uint16_t border, uint16_t text) {
+  fillRoundRect(x, y, w, h, 10, rgb565(12, 30, 32));
+  drawRoundRect(x, y, w, h, 10, border);
+  drawTextCentered(x + w / 2, y + (h - 12) / 2, label, text, 1);
 }
 
 void drawAircraftPopup(uint16_t green, uint16_t text, uint16_t panel) {
   if (selectedPlane < 0 || selectedPlane >= aircraftCount()) return;
   const LivePlane* details = trafficLive ? &livePlanes[selectedPlane] : nullptr;
-  char line[40];
-  blendRoundRect(52, 124, 376, 214, 18, rgb565(0, 10, 9), 238);
-  drawRoundRect(52, 124, 376, 214, 18, rgb565(76, 210, 102));
-  drawText(82, 148, "AVION SELECTIONNE", green, 1);
-  drawText(82, 178, planeCallsign(selectedPlane), green, 3);
-  if (details && details->airline[0]) {
-    snprintf(line, sizeof(line), "%.24s", details->airline);
-    drawText(82, 213, line, green, 1);
+  char line[56];
+  blendRoundRect(52, 122, 376, 238, 18, rgb565(4, 17, 22), 247);
+  drawRoundRect(52, 122, 376, 238, 18, green);
+  drawText(80, 146, planeCallsign(selectedPlane), green, 3);
+  snprintf(line, sizeof(line), "%.22s  %.11s", planeType(selectedPlane), details ? details->registration : "");
+  drawText(80, 184, line, text, 1);
+  snprintf(line, sizeof(line), "%d km    %d m", planeDistanceKm(selectedPlane), planeAltitudeM(selectedPlane));
+  drawText(80, 207, line, text, 1);
+  const int speed = planeSpeedKmh(selectedPlane);
+  if (speed >= 0) snprintf(line, sizeof(line), "%d km/h    %d deg", speed, (planeHeading(selectedPlane) + 450) % 360);
+  else snprintf(line, sizeof(line), "-- km/h    %d deg", (planeHeading(selectedPlane) + 450) % 360);
+  drawText(80, 229, line, text, 1);
+  snprintf(line, sizeof(line), "DEP  %.23s", details && details->departure[0] ? details->departure : "--");
+  drawText(80, 255, line, text, 1);
+  snprintf(line, sizeof(line), "ARR  %.23s", details && details->arrival[0] ? details->arrival : "--");
+  drawText(80, 276, line, text, 1);
+  if (details && !details->departure[0] && !details->arrival[0]) {
+    snprintf(line, sizeof(line), "%.28s", planeRoute(selectedPlane));
+    drawText(80, 296, line, text, 0);
   }
-  snprintf(line, sizeof(line), "%.15s  %.11s", planeType(selectedPlane),
-           details ? details->registration : "");
-  drawText(82, 233, line, text, 1);
-  snprintf(line, sizeof(line), "%.27s", planeRoute(selectedPlane));
-  drawText(82, 252, line, text, 1);
-  if (planeSpeedKmh(selectedPlane) >= 0) {
-    snprintf(line, sizeof(line), "%dKM  %dKM/H", planeDistanceKm(selectedPlane), planeSpeedKmh(selectedPlane));
-  } else {
-    snprintf(line, sizeof(line), "%dKM  -- KM/H", planeDistanceKm(selectedPlane));
-  }
-  drawText(82, 280, line, text, 1);
-  snprintf(line, sizeof(line), "%dM  %dDEG", planeAltitudeM(selectedPlane), planeHeading(selectedPlane) + 90);
-  drawText(82, 303, line, text, 1);
 
-  blendRoundRect(286, 218, 106, 70, 12, rgb565(8, 32, 26), 222);
-  drawRoundRect(286, 218, 106, 70, 12, rgb565(88, 220, 116));
-  const bool hasPhoto = trafficLive && selectedPhotoFrame && selectedHex[0] &&
-                        !strcmp(selectedPhotoHex, selectedHex) &&
-                        !strcmp(livePlanes[selectedPlane].photo, "PHOTO OK");
-  if (hasPhoto) {
+  fillRoundRect(286, 215, kPhotoW, kPhotoH, 8, rgb565(15, 31, 35));
+  if (selectedPhotoReady()) {
     for (int py = 0; py < kPhotoH; ++py) {
       for (int px = 0; px < kPhotoW; ++px) {
-        const int dx = px - kPhotoW / 2;
-        const int dy = py - kPhotoH / 2;
-        if (dx * dx / 4 + dy * dy <= 2100) {
-          putPixel(286 + px, 218 + py, selectedPhotoFrame[py * kPhotoW + px]);
-        }
+        putPixel(286 + px, 215 + py, selectedPhotoFrame[(py * kPhotoZoomH / kPhotoH) * kPhotoZoomW +
+                                                      px * kPhotoZoomW / kPhotoW]);
       }
     }
-    blendRoundRect(286, 218, 106, 70, 12, rgb565(0, 30, 18), 54);
+    drawButton(362, 257, 28, 26, "+", green, text);
   } else {
-    drawTextCentered(339, 238, "PHOTO", green, 1);
-    drawTextCentered(339, 257, trafficLive ? livePlanes[selectedPlane].photo : "INDISPONIBLE", text, 1);
+    drawTextCentered(339, 242, details ? details->photo : "SANS PHOTO", text, 0);
   }
+  drawRoundRect(286, 215, kPhotoW, kPhotoH, 8, green);
+  if (details && details->hex[0]) {
+    const bool tracked = followingPlane && !strcmp(details->hex, trackedHex);
+    drawButton(80, 319, 104, 29, tracked ? "ARRETER" : "SUIVRE", green, text);
+  }
+  drawButton(286, 319, 106, 29, "DETAILS", green, text);
+  drawButton(371, 140, 36, 36, "X", green, text);
+}
 
-  fillRoundRect(286, 296, 106, 30, 9, rgb565(16, 55, 29));
-  drawRoundRect(286, 296, 106, 30, 9, green);
-  drawTextCentered(339, 305, "DETAILS", text, 1);
-
-  blendRoundRect(378, 144, 34, 34, 13, rgb565(2, 24, 16), 226);
-  drawRoundRect(378, 144, 34, 34, 13, green);
-  drawTextCentered(395, 153, "X", text, 2);
+void drawEnlargedPhoto(uint16_t green, uint16_t text) {
+  fillRoundRect(56, 80, 368, 321, 18, rgb565(5, 16, 20));
+  drawRoundRect(56, 80, 368, 321, 18, green);
+  drawTextCentered(240, 102, selectedPhotoReady() && selectedPlane >= 0 ? planeCallsign(selectedPlane) : "PHOTO", text, 2);
+  if (selectedPhotoReady()) {
+    for (int py = 0; py < kPhotoZoomH; ++py) {
+      for (int px = 0; px < kPhotoZoomW; ++px) {
+        putPixel(72 + px, 129 + py, selectedPhotoFrame[py * kPhotoZoomW + px]);
+      }
+    }
+  }
+  drawButton(177, 362, 126, 28, "RETOUR", green, text);
 }
 
 void drawAircraftAnecdote(uint16_t green, uint16_t text) {
@@ -2055,7 +2314,7 @@ void drawAircraftAnecdote(uint16_t green, uint16_t text) {
   drawText(76, 104, "ANECDOTES", green, 2);
   drawText(76, 132, anecdoteCallsign, text, 1);
   drawText(76, 158, anecdoteStatus, green, 1);
-  if (anecdoteAnswer[0]) drawWrappedText(76, 186, 328, 9, anecdoteAnswer, text);
+  if (anecdoteAnswer[0]) anecdoteMaxScroll = drawWrappedText(76, 183, 328, 9, anecdoteAnswer, text, anecdoteScroll);
   else if (anecdoteInProgress || anecdoteRequested) {
     drawTextCentered(240, 225, "Recherche en cours...", text, 1);
   }
@@ -2068,7 +2327,7 @@ void drawAircraftAnecdote(uint16_t green, uint16_t text) {
 }
 
 void drawScreenNav(uint16_t green, uint16_t text, uint16_t panel) {
-  const char* labels[] = {"HOME", "REGL", "IA", "GAG NUL", "METEO"};
+  const char* labels[] = {"HOME", "REGL", "IA", "GAG", "METEO"};
   constexpr int width = 68;
   constexpr int height = 32;
   constexpr int gap = 4;
@@ -2172,8 +2431,8 @@ void buildRadarBaseFrame() {
   constexpr int cy = kRadarCy;
   constexpr int r = kRadarRadius;
   const uint16_t black = rgb565(2, 5, 3);
-  const uint16_t green = rgb565(141, 255, 111);
-  const uint16_t softGreen = rgb565(82, 224, 121);
+  const uint16_t green = rgb565(156, 238, 205);
+  const uint16_t softGreen = rgb565(109, 195, 181);
   const uint16_t dim = rgb565(27, 75, 37);
 
   for (int y = 0; y < kHeight; ++y) {
@@ -2200,13 +2459,12 @@ void buildRadarBaseFrame() {
         const int d2 = dx * dx + dy * dy;
         if (d2 <= (kMapRadius - 2) * (kMapRadius - 2)) {
           const int index = y * kWidth + x;
-          frame[index] = blend565(frame[index], mapFrame[index], 156);
+          frame[index] = blend565(frame[index], mapFrame[index], 232);
         }
       }
     }
   }
-  blendFillCircle(cx, cy, kMapRadius - 2, rgb565(1, 5, 2), 72);
-  blendFillCircle(cx, cy, r / 2, rgb565(24, 112, 43), 6);
+  blendFillCircle(cx, cy, kMapRadius - 2, rgb565(5, 12, 14), 18);
 
   blendCircle(cx, cy, kMapRadius - 1, softGreen, 46);
   blendCircle(cx, cy, r, green, 135);
@@ -2223,10 +2481,79 @@ void buildRadarBaseFrame() {
               cx + cosf(rad) * r, cy + sinf(rad) * r, softGreen, 23);
   }
 
-  drawTextOnUpperArc(cx, cy, 216, "(c) OpenStreetMap contributors", rgb565(100, 159, 107));
 
   frame = drawFrame;
   radarBaseDirty = false;
+}
+
+void drawTrackSegment(int ax, int ay, int bx, int by, uint16_t color) {
+  const float x = ax - kRadarCx;
+  const float y = ay - kRadarCy;
+  const float dx = bx - ax;
+  const float dy = by - ay;
+  const float a = dx * dx + dy * dy;
+  if (a == 0) return;
+  const float dot = x * dx + y * dy;
+  const float discriminant = dot * dot - a * (x * x + y * y - kRadarRadius * kRadarRadius);
+  if (discriminant < 0) return;
+  const float root = sqrtf(discriminant);
+  const float start = max(0.0f, (-dot - root) / a);
+  const float end = min(1.0f, (-dot + root) / a);
+  if (end < start) return;
+  drawLine(roundf(ax + start * dx), roundf(ay + start * dy),
+                roundf(ax + end * dx), roundf(ay + end * dy), color);
+}
+
+void drawAircraftTrack() {
+  int previousX = 0;
+  int previousY = 0;
+  for (int i = 0; i < trackCount; ++i) {
+    const TrackPoint& p = trackPoints[(trackFirst + i) % kTrackCapacity];
+    const double distance = distanceKm(radarLat, radarLon, p.lat, p.lon);
+    const double bearing = bearingDeg(radarLat, radarLon, p.lat, p.lon) * DEG_TO_RAD;
+    const double radius = (distance / radarRangeKm) * (kRadarRadius - 26);
+    const int x = static_cast<int>(round(kRadarCx + sin(bearing) * radius));
+    const int y = static_cast<int>(round(kRadarCy - cos(bearing) * radius));
+    if (i && !p.gap) {
+      const int strength = i * 120 / (trackCount - 1);
+      drawTrackSegment(previousX, previousY, x, y, rgb565(38 + strength / 2, 96 + strength, 92 + strength / 2));
+    }
+    previousX = x;
+    previousY = y;
+  }
+}
+
+void drawAircraftSymbol(int index, uint16_t color, uint16_t accent) {
+  const bool live = trafficLive && livePlaneCount > 0;
+  const AircraftIcon icon = live ? livePlanes[index].icon : AircraftIcon::Medium;
+  const int x = planeX(index);
+  const int y = planeY(index);
+  const float heading = planeHeading(index) * DEG_TO_RAD;
+  const float forwardX = cosf(heading);
+  const float forwardY = sinf(heading);
+  const bool tracked = live && followingPlane && !strcmp(livePlanes[index].hex, trackedHex);
+  if (index == selectedPlane || tracked) drawCircle(x, y, 18, accent);
+  const auto stroke = [&](float from, float fromSide, float to, float toSide) {
+    drawThickLine(lroundf(x + from * forwardX - fromSide * forwardY),
+                  lroundf(y + from * forwardY + fromSide * forwardX),
+                  lroundf(x + to * forwardX - toSide * forwardY),
+                  lroundf(y + to * forwardY + toSide * forwardX), color);
+  };
+
+  if (icon == AircraftIcon::Helicopter) {
+    color = rgb565(255, 207, 126);
+    stroke(-9, 0, 6, 0);
+    stroke(1, -9, 1, 9);
+    stroke(-7, -3, -7, 3);
+    drawCircle(x, y, 5, color);
+    return;
+  }
+  const int length = icon == AircraftIcon::Super ? 14 : icon == AircraftIcon::Heavy ? 11 :
+                     icon == AircraftIcon::Light ? 6 : 8;
+  stroke(-length, 0, length, 0);
+  stroke(icon == AircraftIcon::Light ? 0 : -length / 3, -length, 2, 0);
+  stroke(2, 0, icon == AircraftIcon::Light ? 0 : -length / 3, length);
+  stroke(-length + 2, -length / 3, -length + 3, length / 3);
 }
 
 void drawRadarFrame() {
@@ -2236,9 +2563,9 @@ void drawRadarFrame() {
   constexpr int cy = kRadarCy;
   constexpr int r = kRadarRadius;
   const uint16_t black = rgb565(2, 5, 3);
-  const uint16_t green = rgb565(141, 255, 111);
-  const uint16_t softGreen = rgb565(82, 224, 121);
-  const uint16_t glow = rgb565(82, 224, 121);
+  const uint16_t green = rgb565(156, 238, 205);
+  const uint16_t softGreen = rgb565(109, 195, 181);
+  const uint16_t glow = rgb565(109, 195, 181);
   const uint16_t dim = rgb565(27, 75, 37);
   const uint16_t panel = rgb565(4, 10, 6);
   const uint16_t text = rgb565(238, 244, 239);
@@ -2252,42 +2579,29 @@ void drawRadarFrame() {
     fillCircle(cx, cy, r, black);
   }
 
-  blendRadarSweep(cx, cy, r - 14, sweepDeg, softGreen);
+  blendRadarSweep(cx, cy, r - 12, sweepDeg, softGreen);
   const float sweepRad = sweepDeg * DEG_TO_RAD;
   blendLine(cx, cy,
             cx + static_cast<int>(cosf(sweepRad) * (r - 10)),
             cy + static_cast<int>(sinf(sweepRad) * (r - 10)),
-            green, 128);
+            green, 85);
   blendLine(cx + 1, cy,
             cx + 1 + static_cast<int>(cosf(sweepRad) * (r - 10)),
             cy + static_cast<int>(sinf(sweepRad) * (r - 10)),
             green, 45);
 
-  const int count = aircraftCount();
-  for (int planeIndex = 0; planeIndex < count; ++planeIndex) {
-    if (!planeVisible(planeIndex)) continue;
-    const float ar = planeHeading(planeIndex) * DEG_TO_RAD;
-    const int x = planeX(planeIndex);
-    const int y = planeY(planeIndex);
-    const int noseX = x + static_cast<int>(cosf(ar) * 11);
-    const int noseY = y + static_cast<int>(sinf(ar) * 11);
-    const int leftX = x + static_cast<int>(cosf(ar + 2.55f) * 7);
-    const int leftY = y + static_cast<int>(sinf(ar + 2.55f) * 7);
-    const int rightX = x + static_cast<int>(cosf(ar - 2.55f) * 7);
-    const int rightY = y + static_cast<int>(sinf(ar - 2.55f) * 7);
-    if (planeIndex == selectedPlane) {
-      drawCircle(x, y, 17, softGreen);
-      blendThickLine(cx, cy, x, y, glow, 75);
-    }
-    blendFillCircle(x, y, planeIndex == selectedPlane ? 15 : 10, glow, planeIndex == selectedPlane ? 34 : 12);
-    blendFillCircle(x, y, planeIndex == selectedPlane ? 11 : 7, green, planeIndex == selectedPlane ? 20 : 8);
-    fillTriangle(noseX + 1, noseY + 1, leftX + 1, leftY + 1, rightX + 1, rightY + 1, rgb565(0, 8, 6));
-    fillTriangle(noseX, noseY, leftX, leftY, rightX, rightY, green);
-    drawLine(noseX, noseY, leftX, leftY, green);
-    drawLine(noseX, noseY, rightX, rightY, green);
+  drawAircraftTrack();
+  for (int i = 0; i < aircraftCount(); ++i) {
+    if (planeVisible(i)) drawAircraftSymbol(i, text, glow);
   }
 
-  drawTextCentered(cx, 77, "18:47", text, 1);
+  if (followingPlane && selectedPlane < 0 && !anecdoteOpen && !photoOpen && appView == AppView::Radar) {
+    char tracking[42];
+    snprintf(tracking, sizeof(tracking), "%s %s", trackedVisible ? "SUIVI" : "SIGNAL PERDU", trackedCallsign);
+    fillRoundRect(137, 62, 206, 32, 13, rgb565(15, 35, 43));
+    drawRoundRect(137, 62, 206, 32, 13, softGreen);
+    drawTextCentered(cx, 72, tracking, text, 1);
+  }
   char innerRange[8];
   char outerRange[8];
   snprintf(innerRange, sizeof(innerRange), "%d", radarRangeKm * 2 / 5);
@@ -2302,15 +2616,26 @@ void drawRadarFrame() {
 
   if (appView != AppView::Radar) {
     drawMenuPanel(green, text, panel);
+  } else if (photoOpen) {
+    drawEnlargedPhoto(green, text);
   } else if (anecdoteOpen) {
     drawAircraftAnecdote(green, text);
   } else if (selectedPlane >= 0) {
     drawAircraftPopup(green, text, panel);
   } else {
-    drawScreenNav(green, text, rgb565(1, 12, 12));
+    const uint32_t now = millis();
+    if (navVisible(now)) drawScreenNav(green, text, rgb565(1, 12, 12));
+    if (!trafficLive || trafficFetchFailed || now - snapshotMs >= 20000) {
+      char age[36];
+      if (trafficLive) snprintf(age, sizeof(age), "TRAFIC %lu S", (unsigned long)((now - snapshotMs) / 1000));
+      else strlcpy(age, WiFi.status() != WL_CONNECTED ? "WIFI HORS LIGNE" :
+                   trafficFetchFailed ? "TRAFIC HORS LIGNE" : "ATTENTE TRAFIC", sizeof(age));
+      drawButton(150, 316, 180, 30, age, green, text);
+    }
+    if (mapReady) drawTextCentered(240, 412, "(c) OpenStreetMap", text, 0);
   }
 
-  if (millis() < touchMarkerUntilMs) {
+  if (!gt911Ok && millis() < touchMarkerUntilMs) {
     drawCircle(lastTouchX, lastTouchY, 16, rgb565(120, 255, 130));
   }
 
@@ -2321,10 +2646,51 @@ void drawRadarFrame() {
   esp_lcd_panel_draw_bitmap(lcdPanel, 0, 0, kWidth, kHeight, frame);
 }
 
+void applyBacklight() {
+  ledcWrite(1, (1023U * backlightPercent + 50) / 100);
+}
+
 void initBacklight() {
   ledcSetup(1, 20000, 10);
   ledcAttachPin(kBacklightPin, 1);
-  ledcWrite(1, 800);
+  applyBacklight();
+}
+
+void changeBrightness(int offset) {
+  const int next = constrain(static_cast<int>(backlightPercent) + offset, 10, 100);
+  if (next == backlightPercent) return;
+  backlightPercent = next;
+  applyBacklight();
+  if (prefs.begin("flightdesk", false)) {
+    prefs.putUChar("brightness", backlightPercent);
+    prefs.end();
+  }
+}
+
+void togglePreference(std::atomic<bool>& setting, const char* key) {
+  const bool value = !setting.load();
+  setting.store(value);
+  if (prefs.begin("flightdesk", false)) {
+    prefs.putBool(key, value);
+    prefs.end();
+  }
+}
+
+void drawBootCredit() {
+  if (!frame || !lcdPanel) return;
+  fillRect(0, 0, kWidth, kHeight, rgb565(5, 15, 21));
+  const uint16_t title = rgb565(156, 238, 205);
+  const uint16_t text = rgb565(238, 244, 239);
+  drawTextCentered(240, 195, "FlightDesk", title, 3);
+  const char* credit = "Cree par Romain Jeanneret";
+  const int x = 240 - textWidth(credit, 2) / 2;
+  drawText(x, 246, credit, text, 2);
+  for (const char* prefix : {"Cr", "Cre"}) {
+    const int e = x + textWidth(prefix, 2) + textWidth("e", 2) / 2;
+    drawLine(e - 2, 246, e + 1, 243, text);
+    drawLine(e - 2, 247, e + 1, 244, text);
+  }
+  esp_lcd_panel_draw_bitmap(lcdPanel, 0, 0, kWidth, kHeight, frame);
 }
 
 bool initDisplay() {
@@ -2435,15 +2801,16 @@ bool initDisplay() {
     Serial.println("[DISPLAY] Tile buffer PSRAM KO");
     return false;
   }
-  jpegBufferSize = 96 * 1024;
+  jpegBufferSize = 256 * 1024;
   jpegBuffer = static_cast<uint8_t*>(heap_caps_malloc(jpegBufferSize, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
   if (!jpegBuffer) {
     Serial.println("[DISPLAY] JPEG buffer PSRAM KO");
     return false;
   }
-  selectedPhotoFrame = static_cast<uint16_t*>(heap_caps_malloc(kPhotoW * kPhotoH * sizeof(uint16_t),
-                                                              MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
-  if (!selectedPhotoFrame) {
+  constexpr size_t photoBytes = kPhotoZoomW * kPhotoZoomH * sizeof(uint16_t);
+  selectedPhotoFrame = static_cast<uint16_t*>(heap_caps_malloc(photoBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+  stagingPhotoFrame = static_cast<uint16_t*>(heap_caps_malloc(photoBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+  if (!selectedPhotoFrame || !stagingPhotoFrame) {
     Serial.println("[DISPLAY] Photo framebuffer PSRAM KO");
     return false;
   }
@@ -2465,26 +2832,27 @@ void printHeader() {
 }
 
 void loadWifiSettings() {
-  storedSsid[0] = '\0';
-  storedPassword[0] = '\0';
-  if (!prefs.begin("flightdesk", true)) {
-    Serial.println("[WIFI] NVS lecture KO");
-    return;
+  if (prefs.begin("flightdesk", true)) {
+    autoNav = prefs.getBool("nav_auto_hide", true);
+    maleVoice = prefs.getBool("male_voice", false);
+    const String ssid = prefs.getString("ssid", "");
+    const String password = prefs.getString("pass", "");
+    const String key = prefs.getString("gemini_key", FLIGHTDESK_GEMINI_API_KEY);
+    const String apPassword = prefs.getString("ap_pass", "");
+    prefs.end();
+    strlcpy(storedSsid, ssid.c_str(), sizeof(storedSsid));
+    strlcpy(storedPassword, password.c_str(), sizeof(storedPassword));
+    strlcpy(storedGeminiKey, key.c_str(), sizeof(storedGeminiKey));
+    strlcpy(setupApPassword, apPassword.c_str(), sizeof(setupApPassword));
+  } else {
+    strlcpy(storedGeminiKey, FLIGHTDESK_GEMINI_API_KEY, sizeof(storedGeminiKey));
   }
-  const String ssid = prefs.getString("ssid", "");
-  const String password = prefs.getString("pass", "");
-  const String geminiKey = prefs.getString("gemini_key", FLIGHTDESK_GEMINI_API_KEY);
-  const String apPassword = prefs.getString("ap_pass", "");
-  prefs.end();
-  copyClean(storedSsid, sizeof(storedSsid), ssid.c_str(), "");
-  copyClean(storedPassword, sizeof(storedPassword), password.c_str(), "");
-  copyClean(storedGeminiKey, sizeof(storedGeminiKey), geminiKey.c_str(), "");
-  copyClean(setupApPassword, sizeof(setupApPassword), apPassword.c_str(), "");
-  if (storedGeminiKey[0]) copyClean(geminiStatus, sizeof(geminiStatus), "PRET A TESTER", "");
-  if (strlen(setupApPassword) < 8 && prefs.begin("flightdesk", false)) {
-    static const char alphabet[] = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
-    for (int i = 0; i < 12; ++i) setupApPassword[i] = alphabet[esp_random() % (sizeof(alphabet) - 1)];
-    setupApPassword[12] = '\0';
+  if (storedGeminiKey[0]) strlcpy(geminiStatus, "PRET A TESTER", sizeof(geminiStatus));
+  if (strlen(setupApPassword) >= 8) return;
+  static const char alphabet[] = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+  for (int i = 0; i < 12; ++i) setupApPassword[i] = alphabet[esp_random() % (sizeof(alphabet) - 1)];
+  setupApPassword[12] = '\0';
+  if (prefs.begin("flightdesk", false)) {
     prefs.putString("ap_pass", setupApPassword);
     prefs.end();
   }
@@ -2639,40 +3007,14 @@ void requestGeminiTest() {
 }
 
 void copyFrenchForScreen(char* dst, size_t capacity, const char* src) {
-  size_t out = 0;
-  for (const uint8_t* p = reinterpret_cast<const uint8_t*>(src); *p && out + 1 < capacity; ++p) {
-    if (*p == '\n') { dst[out++] = '\n'; continue; }
-    if (*p >= 32 && *p < 127) { dst[out++] = static_cast<char>(*p); continue; }
-    if (*p == 0xC3 && p[1]) {
-      const uint8_t accent = *++p;
-      char replacement = 0;
-      if (accent == 0x80 || accent == 0x82 || accent == 0x84 ||
-          accent == 0xA0 || accent == 0xA2 || accent == 0xA4) replacement = 'a';
-      else if (accent == 0x87 || accent == 0xA7) replacement = 'c';
-      else if ((accent >= 0x88 && accent <= 0x8B) ||
-               (accent >= 0xA8 && accent <= 0xAB)) replacement = 'e';
-      else if ((accent >= 0x8C && accent <= 0x8F) ||
-               (accent >= 0xAC && accent <= 0xAF)) replacement = 'i';
-      else if (accent == 0x94 || accent == 0x96 || accent == 0xB4 || accent == 0xB6) replacement = 'o';
-      else if ((accent >= 0x99 && accent <= 0x9C) ||
-               (accent >= 0xB9 && accent <= 0xBC)) replacement = 'u';
-      if (replacement) dst[out++] = replacement;
-    } else if (*p == 0xE2 && p[1] == 0x80 && p[2]) {
-      p += 2;
-      if (*p == 0x99) dst[out++] = '\'';
-      else if (*p == 0x93 || *p == 0x94) dst[out++] = '-';
-    } else if (*p >= 0xC0 && *p <= 0xDF && p[1]) {
-      ++p;
-    } else if (*p >= 0xE0 && *p <= 0xEF && p[1] && p[2]) {
-      p += 2;
-    }
-  }
-  dst[out] = '\0';
+  strlcpy(dst, toDisplayText(src ? src : "").c_str(), capacity);
 }
 
 void requestSelectedAnecdote() {
   if (selectedPlane < 0 || selectedPlane >= aircraftCount()) return;
   if (anecdoteRequested || anecdoteInProgress) return;
+  anecdoteScroll = 0;
+  anecdoteMaxScroll = 0;
   AnecdoteRequest request = {};
   copyClean(request.hex, sizeof(request.hex), selectedHex, "");
   copyClean(request.callsign, sizeof(request.callsign), planeCallsign(selectedPlane), "VOL");
@@ -2695,6 +3037,8 @@ void requestSelectedAnecdote() {
 
 void requestMoreAnecdotes() {
   if (anecdoteRequested || anecdoteInProgress) return;
+  anecdoteScroll = 0;
+  anecdoteMaxScroll = 0;
   copyClean(previousAnecdote, sizeof(previousAnecdote), anecdoteAnswer, "");
   anecdoteAnswer[0] = '\0';
   copyClean(anecdoteStatus, sizeof(anecdoteStatus), "GEMINI REFLECHIT...", "");
@@ -2721,7 +3065,7 @@ void fetchAircraftAnecdote(const AnecdoteRequest& plane) {
     }
   }
 
-  String prompt = "En francais, donne exactement deux anecdotes courtes sur le modele ou la compagnie de cet avion. "
+  String prompt = "En francais, utilise septante, huitante et nonante. Donne exactement deux anecdotes courtes sur le modele ou la compagnie de cet avion. "
                   "Maximum 300 caracteres au total, sans titre ni markdown. "
                   "N'invente aucun fait sur cet exemplaire, sa destination ou son histoire. "
                   "Si le modele est inconnu, dis que les donnees sont insuffisantes. ";
@@ -2786,6 +3130,8 @@ void fetchAircraftAnecdote(const AnecdoteRequest& plane) {
 
 void requestJoke() {
   if (jokeRequested || jokeInProgress) return;
+  jokeScroll = 0;
+  jokeMaxScroll = 0;
   jokeAnswer[0] = '\0';
   copyClean(jokeStatus, sizeof(jokeStatus), "GEMINI CHERCHE UN GAG...", "");
   lastJokeHttpCode = 0;
@@ -2806,9 +3152,13 @@ void fetchJoke() {
       return;
     }
   }
-  String prompt = "Raconte une seule blague volontairement tres nulle sur les avions, en francais. "
-                  "Deux phrases maximum, 220 caracteres maximum, sans titre, sans markdown ni emoji. "
-                  "Invente une blague differente de toutes celles ci, sans reprendre la meme chute: ";
+  String prompt = trashJokes.load()
+      ? "Écris une blague trash pour adultes en français. Humour noir, absurde ou mordant, avec une vraie chute. "
+        "Tu peux jurer franchement. Évite les jeux de mots faciles et les attaques contre un groupe protégé."
+      : "Écris une blague courte et absurde en français, avec une vraie chute et sans vulgarité.";
+  prompt += " Deux phrases maximum, 220 caractères maximum, sans titre ni Markdown. "
+            "Écris les nombres en utilisant septante, huitante et nonante. "
+            "Varie les sujets et évite de reprendre ces chutes : ";
   for (int i = 0; i < jokeHistoryCount; ++i) {
     prompt += "\n- ";
     prompt += jokeHistory[i];
@@ -2842,7 +3192,7 @@ void fetchJoke() {
       }
       if (jokeAnswer[0] && !jokeWasShown(jokeAnswer)) {
         rememberJoke(jokeAnswer);
-        copyClean(jokeStatus, sizeof(jokeStatus), "GAG CERTIFIE NUL", "");
+        copyClean(jokeStatus, sizeof(jokeStatus), "GAG GEMINI", "");
         http.end();
         break;
       }
@@ -2967,6 +3317,9 @@ void loadLocationSettings() {
   const int savedRange = prefs.getInt("range", 50);
   radarRangeKm = (savedRange == 20 || savedRange == 50 || savedRange == 100 || savedRange == 250)
                      ? savedRange : 50;
+  backlightPercent = constrain(static_cast<int>(prefs.getUChar("brightness", 78)), 10, 100);
+  trashJokes.store(prefs.getBool("trash_jokes", true));
+  openAssistant.store(prefs.getBool("open_assistant", true));
   prefs.end();
   copyClean(homePostal, sizeof(homePostal), savedHomePostal.c_str(), "1188");
   copyClean(currentPostal, sizeof(currentPostal), npa.c_str(), "1188");
@@ -3008,7 +3361,12 @@ void handleSetupRoot() {
   html += F("<button type='submit'>Enregistrer</button></form>");
   html += F("<p>Apres sauvegarde, FlightDesk reconnecte le radar avec ces identifiants.</p>");
   html += F("<p><a href='/ai' style='color:#86ff78'>Configurer Gemini</a></p></main></body></html>");
-  setupServer.send(200, "text/html", html);
+  if (*wifiNotice) {
+    const int footer = html.indexOf("</main>");
+    if (footer >= 0) html = html.substring(0, footer) + "<p>" + htmlEscape(wifiNotice) + "</p>" + html.substring(footer);
+  }
+  setupServer.sendHeader("Cache-Control", "no-store");
+  setupServer.send(200, "text/html; charset=utf-8", html);
 }
 
 void handleGeminiRoot() {
@@ -3080,6 +3438,17 @@ void handleStatus() {
   doc["touch"] = gt911Ok;
   doc["wifi"] = WiFi.status() == WL_CONNECTED;
   doc["traffic_live"] = trafficLive;
+  doc["traffic_interval_ms"] = trafficFetchFailed ? kTrafficRetryMs : kTrafficIntervalMs;
+  doc["traffic_updates"] = trafficUpdates;
+  doc["following_aircraft"] = followingPlane;
+  doc["tracked_callsign"] = trackedCallsign;
+  doc["tracked_visible"] = trackedVisible;
+  doc["track_points"] = trackCount;
+  doc["brightness"] = backlightPercent;
+  doc["trash_jokes"] = trashJokes.load();
+  doc["open_assistant"] = openAssistant.load();
+  doc["vaud_numbers"] = true;
+  doc["assistant_status"] = assistantStatus;
   doc["aircraft_visible"] = visibleAircraftCount();
   doc["traffic_received"] = lastTrafficReceived;
   doc["traffic_api_total"] = lastTrafficApiTotal;
@@ -3114,6 +3483,7 @@ void handleStatus() {
   doc["detail_status"] = lastDetailStatus;
   doc["photo_http_code"] = lastPhotoHttpCode;
   doc["photo_status"] = lastPhotoStatus;
+  doc["photo_open"] = photoOpen;
   doc["gemini_key_configured"] = storedGeminiKey[0] != '\0';
   doc["gemini_status"] = geminiStatus;
   doc["gemini_http_code"] = lastGeminiHttpCode;
@@ -3142,6 +3512,7 @@ void handleStatus() {
     day["rain_percent"] = weatherForecast[i].rainPercent;
   }
   doc["setup_portal_active"] = setupPortalActive;
+  doc["wifi_trial"] = wifiReconnectAtMs != 0 || wifiTrialStartedMs != 0;
   doc["setup_ap_started"] = setupApStarted;
   doc["setup_ap_clients"] = setupApStarted ? WiFi.softAPgetStationNum() : 0;
   if (selectedPlane >= 0 && trafficLive && selectedPlane < livePlaneCount) {
@@ -3151,12 +3522,17 @@ void handleStatus() {
     doc["selected"]["type"] = p.type;
     doc["selected"]["registration"] = p.registration;
     doc["selected"]["route"] = p.route;
+    doc["selected"]["departure"] = p.departure;
+    doc["selected"]["arrival"] = p.arrival;
     doc["selected"]["photo"] = p.photo;
     doc["selected"]["photo_visible"] = selectedPhotoHex[0] && !strcmp(selectedPhotoHex, p.hex) &&
                                            !strcmp(p.photo, "PHOTO OK");
     doc["selected"]["enriched"] = p.enriched;
   }
   doc["git"] = FLIGHTDESK_GIT_REV;
+  doc["nav_auto_hide"] = autoNav.load();
+  doc["male_voice"] = maleVoice.load();
+  doc["traffic_age_s"] = trafficLive ? int((millis() - snapshotMs) / 1000) : -1;
   JsonObject audioStatus = doc["audio"].to<JsonObject>();
   audioFillStatus(audioStatus);
   audioStatus["wiring_confirmed"] = audioWiringConfirmed();
@@ -3260,25 +3636,24 @@ void loadAudioSettings() {
 }
 
 void handleSetupSave() {
-  const String ssid = setupServer.arg("ssid");
-  const String password = setupServer.arg("pass");
-  const String savedPassword = password.length() ? password : String(storedPassword);
-  if (!prefs.begin("flightdesk", false)) {
-    setupServer.send(500, "text/plain", "NVS KO");
+  if (wifiReconnectAtMs || wifiTrialStartedMs) {
+    setupServer.send(409, "text/plain", "Connexion en cours");
     return;
   }
-  prefs.putString("ssid", ssid);
-  prefs.putString("pass", savedPassword);
-  prefs.end();
-  copyClean(storedSsid, sizeof(storedSsid), ssid.c_str(), "");
-  copyClean(storedPassword, sizeof(storedPassword), savedPassword.c_str(), "");
+  const String ssid = setupServer.arg("ssid");
+  String password = setupServer.arg("pass");
+  if (!password.length() && ssid == activeWifiSsid()) password = activeWifiPassword();
+  if (!ssid.length() || ssid.length() >= sizeof(trialSsid) || password.length() >= sizeof(trialPassword) ||
+      (password.length() > 0 && password.length() < 8)) {
+    setupServer.send(400, "text/plain", "Nom ou mot de passe Wi-Fi invalide");
+    return;
+  }
+  strlcpy(trialSsid, ssid.c_str(), sizeof(trialSsid));
+  strlcpy(trialPassword, password.c_str(), sizeof(trialPassword));
+  wifiNotice = "Connexion en cours...";
   wifiReconnectAtMs = millis() + 800;
-  setupServer.send(200, "text/html",
-                   "<!doctype html><meta name='viewport' content='width=device-width,initial-scale=1'>"
-                   "<body style='background:#050b08;color:#eaffea;font-family:-apple-system,BlinkMacSystemFont,Segoe UI,sans-serif;padding:28px'>"
-                   "<h1 style='color:#86ff78'>Wi-Fi enregistre</h1>"
-                   "<p>FlightDesk tente la reconnexion. Vous pouvez revenir au radar.</p></body>");
-  Serial.printf("[WIFI] Nouveau SSID stocke: %s\n", storedSsid);
+  setupServer.sendHeader("Location", "/");
+  setupServer.send(303, "text/plain", "");
 }
 
 void startWifiPortal() {
@@ -3297,7 +3672,49 @@ void startWifiPortal() {
                 WiFi.softAPIP().toString().c_str());
 }
 
+void serviceWifi(uint32_t now) {
+  if (wifiReconnectAtMs && static_cast<int32_t>(now - wifiReconnectAtMs) >= 0) {
+    wifiReconnectAtMs = 0;
+    WiFi.disconnect(false);
+    WiFi.begin(trialSsid, trialPassword);
+    wifiTrialStartedMs = now;
+  }
+  if (wifiTrialStartedMs) {
+    if (WiFi.status() == WL_CONNECTED && WiFi.SSID() == trialSsid) {
+      if (prefs.begin("flightdesk", false)) {
+        prefs.putString("ssid", trialSsid);
+        prefs.putString("pass", trialPassword);
+        prefs.end();
+        strlcpy(storedSsid, trialSsid, sizeof(storedSsid));
+        strlcpy(storedPassword, trialPassword, sizeof(storedPassword));
+        wifiNotice = "Wi-Fi connecté";
+      } else {
+        wifiNotice = "Connecté, mémoire indisponible";
+      }
+      wifiTrialStartedMs = 0;
+      trialPassword[0] = '\0';
+    } else if (now - wifiTrialStartedMs >= 20000) {
+      wifiNotice = "Connexion impossible. Vérifie le réseau et le mot de passe.";
+      wifiTrialStartedMs = 0;
+      trialPassword[0] = '\0';
+      WiFi.disconnect(false);
+      if (*activeWifiSsid()) WiFi.begin(activeWifiSsid(), activeWifiPassword());
+    }
+  }
+  if (WiFi.status() == WL_CONNECTED) {
+    wifiLostSinceMs = 0;
+  } else if (!setupPortalActive) {
+    if (!wifiLostSinceMs) wifiLostSinceMs = now;
+    if (now - wifiLostSinceMs >= 15000) {
+      startWifiPortal();
+      if (appView == AppView::Radar && selectedPlane < 0 && !anecdoteOpen && !photoOpen) appView = AppView::Settings;
+    }
+  }
+}
+
 void connectWifi() {
+  WiFi.persistent(false);
+  WiFi.setAutoReconnect(true);
   const char* ssid = activeWifiSsid();
   const char* password = activeWifiPassword();
   if (strlen(ssid) == 0) {
@@ -3433,6 +3850,7 @@ void setRadarRange(int rangeKm) {
 }
 
 void recenterMap() {
+  stopFollowing(true);
   copyClean(currentPostal, sizeof(currentPostal), homePostal, "1188");
   radarLat = homeLat;
   radarLon = homeLon;
@@ -3492,6 +3910,7 @@ bool resolvePostalCode(const char* code, double& lat, double& lon) {
 }
 
 void applyPostalCode(const char* code, double lat, double lon) {
+  stopFollowing(true);
   copyClean(homePostal, sizeof(homePostal), code, "1188");
   homeLat = lat;
   homeLon = lon;
@@ -3521,6 +3940,43 @@ void shiftMapFrame(int dx, int dy) {
                                      : bg;
     }
   }
+}
+
+void centerOnTrackedPlane(double lat, double lon) {
+  lat = constrain(lat, -80.0, 80.0);
+  const int oldZoom = zoomForRange(radarLat, radarRangeKm, kRadarRadius);
+  const int newZoom = zoomForRange(lat, radarRangeKm, kRadarRadius);
+  if (mapReady && !mapFetchInProgress && oldZoom == newZoom) {
+    const int dx = lround(lonToPixelX(radarLon, oldZoom) - lonToPixelX(lon, oldZoom));
+    const int dy = lround(latToPixelY(radarLat, oldZoom) - latToPixelY(lat, oldZoom));
+    shiftMapFrame(dx, dy);
+  } else {
+    mapReady = false;
+  }
+  radarLat = lat;
+  radarLon = lon;
+  ++mapGeneration;
+  mapDirty = true;
+  radarBaseDirty = true;
+  mapReloadAfterMs = millis() + 250;
+}
+
+void toggleAircraftFollow(const LivePlane& plane) {
+  if (followingPlane && !strcmp(trackedHex, plane.hex)) {
+    stopFollowing();
+  } else {
+    stopFollowing(true);
+    strlcpy(trackedHex, plane.hex, sizeof(trackedHex));
+    strlcpy(trackedCallsign, plane.callsign, sizeof(trackedCallsign));
+    followingPlane = true;
+    trackedVisible = true;
+    recordTrackPoint(plane.lat, plane.lon);
+    centerOnTrackedPlane(plane.lat, plane.lon);
+    updateLivePlanePositions();
+    lastTrafficFetchMs = 0;
+  }
+  selectedPlane = -1;
+  selectedHex[0] = '\0';
 }
 
 void moveMapByPixels(int dx, int dy) {
@@ -3600,6 +4056,40 @@ void handlePostalKeyboardTap(uint16_t x, uint16_t y) {
   }
 }
 
+void handleAssistantKeyboard(uint16_t x, uint16_t y) {
+  if (inRect(x, y, 108, 344, 114, 33)) {
+    assistantKeyboard = false;
+    return;
+  }
+  if (inRect(x, y, 258, 344, 114, 33)) {
+    submitAssistantQuestion();
+    return;
+  }
+  if (inRect(x, y, 80, 288, 58, 36)) {
+    assistantNumeric = !assistantNumeric;
+    return;
+  }
+  if (inRect(x, y, 344, 288, 56, 36)) {
+    if (assistantInput.length()) assistantInput.remove(assistantInput.length() - 1);
+    return;
+  }
+  if (assistantInput.length() >= 240) return;
+  if (inRect(x, y, 149, 288, 184, 36)) {
+    assistantInput += ' ';
+    return;
+  }
+  const auto rows = assistantNumeric ? kAssistantDigits : kAssistantLetters;
+  for (int row = 0; row < 3; ++row) {
+    const int count = strlen(rows[row]);
+    const int left = (kWidth - 34 * count) / 2;
+    if (!inRect(x, y, left, kAssistantRowsY[row], count * 34, 37)) continue;
+    char key = rows[row][(x - left) / 34];
+    if (assistantInput.length() && !assistantNumeric) key = tolower(key);
+    assistantInput += key;
+    return;
+  }
+}
+
 void handleTap(uint16_t x, uint16_t y) {
   lastTouchX = x;
   lastTouchY = y;
@@ -3617,12 +4107,25 @@ void handleTap(uint16_t x, uint16_t y) {
       return;
     }
     if (appView == AppView::Assistant) {
-      if (inRect(x, y, 94, 298, 92, 54)) { startWifiPortal(); return; }
-      if (inRect(x, y, 192, 298, 92, 54)) { requestGeminiTest(); return; }
-      if (inRect(x, y, 290, 298, 92, 54)) { appView = AppView::Radar; return; }
+      if (assistantKeyboard) {
+        handleAssistantKeyboard(x, y);
+      } else if (inRect(x, y, 94, 304, 92, 42)) {
+        startWifiPortal();
+      } else if (inRect(x, y, 192, 304, 92, 42) && !assistantBusy()) {
+        assistantNumeric = false;
+        assistantKeyboard = true;
+      } else if (inRect(x, y, 290, 304, 92, 42)) {
+        appView = AppView::Radar;
+      }
       return;
     }
     if (appView == AppView::Settings) {
+      if (preferencesOpen) {
+        if (inRect(x, y, 100, 175, 280, 38)) togglePreference(trashJokes, "trash_jokes");
+        else if (inRect(x, y, 100, 227, 280, 38)) togglePreference(openAssistant, "open_assistant");
+        else if (inRect(x, y, 177, 302, 126, 34)) preferencesOpen = false;
+        return;
+      }
       if (postalKeyboardOpen) {
         handlePostalKeyboardTap(x, y);
         return;
@@ -3639,8 +4142,11 @@ void handleTap(uint16_t x, uint16_t y) {
         if (index < 4) setRadarRange(ranges[index]);
         return;
       }
-      if (inRect(x, y, 96, 290, 138, 44)) { startWifiPortal(); return; }
-      if (inRect(x, y, 246, 290, 128, 44)) {
+      if (inRect(x, y, 100, 256, 47, 33)) { changeBrightness(-10); return; }
+      if (inRect(x, y, 333, 256, 47, 33)) { changeBrightness(10); return; }
+      if (inRect(x, y, 100, 296, 84, 30)) { startWifiPortal(); return; }
+      if (inRect(x, y, 192, 296, 96, 30)) { preferencesOpen = true; return; }
+      if (inRect(x, y, 296, 296, 84, 30)) {
         appView = AppView::Radar;
         return;
       }
@@ -3650,6 +4156,11 @@ void handleTap(uint16_t x, uint16_t y) {
       appView = AppView::Radar;
       selectedPlane = -1;
     }
+    return;
+  }
+
+  if (photoOpen) {
+    photoOpen = false;
     return;
   }
 
@@ -3663,7 +4174,15 @@ void handleTap(uint16_t x, uint16_t y) {
   }
 
   if (selectedPlane >= 0) {
-    if (inRect(x, y, 282, 291, 116, 40)) {
+    if (selectedPhotoReady() && inRect(x, y, 286, 215, kPhotoW, kPhotoH)) {
+      photoOpen = true;
+      return;
+    }
+    if (inRect(x, y, 76, 315, 112, 38) && trafficLive && livePlanes[selectedPlane].hex[0]) {
+      toggleAircraftFollow(livePlanes[selectedPlane]);
+      return;
+    }
+    if (inRect(x, y, 282, 315, 116, 38)) {
       requestSelectedAnecdote();
       return;
     }
@@ -3672,10 +4191,15 @@ void handleTap(uint16_t x, uint16_t y) {
       selectedHex[0] = '\0';
       return;
     }
-    if (!inRect(x, y, 52, 124, 376, 214)) {
+    if (!inRect(x, y, 52, 122, 376, 238)) {
       selectedPlane = -1;
       selectedHex[0] = '\0';
     }
+    return;
+  }
+
+  if (followingPlane && inRect(x, y, 137, 62, 206, 32)) {
+    stopFollowing();
     return;
   }
 
@@ -3712,6 +4236,15 @@ void pollTouch() {
   uint16_t y = 0;
   const bool down = readTouch(x, y);
   const uint32_t now = millis();
+  if (down && !touchWasDown && !wakingNav && appView == AppView::Radar &&
+      !photoOpen && !anecdoteOpen && selectedPlane < 0 && !navVisible(now)) wakingNav = true;
+  if (down || touchWasDown || wakingNav) navActivity = now;
+  if (wakingNav) {
+    wakingNav = down;
+    touchWasDown = false;
+    touchActive = false;
+    return;
+  }
   touchActive = down;
   if (down) {
     lastTouchX = x;
@@ -3724,17 +4257,22 @@ void pollTouch() {
     }
   }
   if (down && !touchWasDown) {
+    textDragging = false;
+    dragTextScroll = appView == AppView::Joke ? jokeScroll :
+                     appView == AppView::Assistant ? assistantScroll : anecdoteScroll;
     ++touchCount;
     touchStartX = x;
     touchStartY = y;
     dragLastX = x;
     dragLastY = y;
     mapDragging = false;
-    dragCandidate = appView == AppView::Radar && selectedPlane < 0 && inRadarCircle(x, y) && !inBottomNav(x, y);
+    dragCandidate = appView == AppView::Radar && !anecdoteOpen && !photoOpen && selectedPlane < 0 && inRadarCircle(x, y) && !inBottomNav(x, y) &&
+                    !(followingPlane && inRect(x, y, 137, 62, 206, 32));
   } else if (down && touchWasDown && dragCandidate) {
     const int totalDx = static_cast<int>(x) - static_cast<int>(touchStartX);
     const int totalDy = static_cast<int>(y) - static_cast<int>(touchStartY);
     if (!mapDragging && totalDx * totalDx + totalDy * totalDy > 9 * 9) {
+      stopFollowing();
       mapDragging = true;
       selectedPlane = -1;
     }
@@ -3745,6 +4283,20 @@ void pollTouch() {
       dragLastX = x;
       dragLastY = y;
     }
+  } else if (down && touchWasDown && inRect(touchStartX, touchStartY, 76, 170, 328, 130)) {
+    const int delta = static_cast<int>(touchStartY) - y;
+    if (abs(delta) >= 12 || textDragging) {
+      if (appView == AppView::Joke && jokeMaxScroll > 0) {
+        jokeScroll = constrain(dragTextScroll + delta / 19, 0, jokeMaxScroll);
+        textDragging = true;
+      } else if (appView == AppView::Assistant && !assistantKeyboard && assistantMaxScroll > 0) {
+        assistantScroll = constrain(dragTextScroll + delta / 19, 0, assistantMaxScroll);
+        textDragging = true;
+      } else if (appView == AppView::Radar && anecdoteOpen && anecdoteMaxScroll > 0) {
+        anecdoteScroll = constrain(dragTextScroll + delta / 19, 0, anecdoteMaxScroll);
+        textDragging = true;
+      }
+    }
   } else if (!down && touchWasDown) {
     if (mapDragging) {
       saveLocationSettings();
@@ -3753,7 +4305,7 @@ void pollTouch() {
       lastTrafficFetchMs = 0;
       updateLivePlanePositions();
       Serial.printf("[MAP] Centre manuel %.5f,%.5f\n", radarLat, radarLon);
-    } else {
+    } else if (!textDragging) {
       handleTap(touchStartX, touchStartY);
     }
     dragCandidate = false;
@@ -3764,12 +4316,12 @@ void pollTouch() {
 
 void trafficFetchTask(void*) {
   for (;;) {
-    if (trafficFetchRequested && !trafficFetchInProgress) {
-      trafficFetchRequested = false;
-      trafficFetchInProgress = true;
-      fetchTraffic();
-      trafficFrameDirty = true;
-      trafficFetchInProgress = false;
+    if (trafficFetchRequested.load()) {
+      trafficFetchInProgress.store(true);
+      trafficFetchRequested.store(false);
+      trafficResult = fetchTraffic(trafficQuery);
+      trafficResultReady.store(true);
+      trafficFetchInProgress.store(false);
     }
     vTaskDelay(pdMS_TO_TICKS(80));
   }
@@ -3787,20 +4339,135 @@ void mapFetchTask(void*) {
 
 void enrichTask(void*) {
   for (;;) {
-    const int request = enrichRequestedPlane;
-    if (request >= 0 && !enrichInProgress) {
-      enrichRequestedPlane = -1;
-      enrichInProgress = true;
-      enrichPlane(request);
-      enrichInProgress = false;
+    if (enrichRequested.load()) {
+      enrichInProgress.store(true);
+      enrichRequested.store(false);
+      enrichResult = enrichPlane(enrichRequest);
+      enrichResultReady.store(true);
+      enrichInProgress.store(false);
     }
     vTaskDelay(pdMS_TO_TICKS(80));
   }
 }
 
+struct AssistantTurn {
+  String question;
+  String answer;
+};
+constexpr int kAssistantTurns = 6;
+AssistantTurn assistantHistory[kAssistantTurns];
+int assistantTurnCount = 0;
+String assistantRadarContext;
+
+void fetchAssistantReply() {
+  assistantResult = "";
+  if (!storedGeminiKey[0] || WiFi.status() != WL_CONNECTED) {
+    assistantResultStatus = storedGeminiKey[0] ? "WIFI HORS LIGNE" : "CLE GEMINI ABSENTE";
+    return;
+  }
+  if (time(nullptr) < 1700000000) {
+    configTime(0, 0, "pool.ntp.org", "time.google.com");
+    const uint32_t started = millis();
+    while (time(nullptr) < 1700000000 && millis() - started < 8000) delay(200);
+    if (time(nullptr) < 1700000000) {
+      assistantResultStatus = "HORLOGE INDISPONIBLE";
+      return;
+    }
+  }
+
+  JsonDocument request;
+  String instruction = "Tu es FlightDesk. Réponds en français en quelques phrases et tiens compte des échanges précédents. "
+                       "Pour les nombres, utilise septante, huitante et nonante comme dans le canton de Vaud. ";
+  if (openAssistant.load()) instruction += "Réponds sur tous les sujets. Utilise les informations du radar uniquement si la question le demande. ";
+  else instruction += "Limite tes réponses à l’aviation et aux vols. ";
+  request["systemInstruction"]["parts"][0]["text"] = instruction + assistantRadarContext;
+  JsonArray contents = request["contents"].to<JsonArray>();
+  const auto addTurn = [&](const char* role, const String& message) {
+    JsonObject turn = contents.add<JsonObject>();
+    turn["role"] = role;
+    turn["parts"][0]["text"] = message;
+  };
+  for (int i = 0; i < assistantTurnCount; ++i) {
+    addTurn("user", assistantHistory[i].question);
+    addTurn("model", assistantHistory[i].answer);
+  }
+  addTurn("user", assistantQuestion);
+  request["generationConfig"]["maxOutputTokens"] = 256;
+  String body;
+  serializeJson(request, body);
+
+  WiFiClientSecure client;
+  client.setCACert(kGoogleRoots);
+  HTTPClient http;
+  http.setTimeout(18000);
+  assistantResultStatus = "GEMINI INDISPONIBLE";
+  if (!http.begin(client, "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent")) return;
+  http.addHeader("Content-Type", "application/json");
+  http.addHeader("x-goog-api-key", storedGeminiKey);
+  const int code = http.POST(body);
+  if (code == HTTP_CODE_OK) {
+    JsonDocument response;
+    if (!deserializeJson(response, http.getString())) {
+      for (JsonObject part : response["candidates"][0]["content"]["parts"].as<JsonArray>()) {
+        if (part["thought"] | false) continue;
+        const char* text = part["text"] | "";
+        if (*text) {
+          if (assistantResult.length()) assistantResult += '\n';
+          assistantResult += text;
+        }
+      }
+    }
+  } else if (code == 429) {
+    assistantResultStatus = "QUOTA GEMINI DEPASSE";
+  }
+  http.end();
+  assistantResult.trim();
+  if (!assistantResult.length()) return;
+  if (assistantTurnCount == kAssistantTurns) {
+    for (int i = 1; i < kAssistantTurns; ++i) assistantHistory[i - 1] = std::move(assistantHistory[i]);
+    --assistantTurnCount;
+  }
+  assistantHistory[assistantTurnCount++] = {assistantQuestion, assistantResult};
+  assistantResultStatus = "GEMINI";
+}
+
+bool assistantBusy() {
+  return assistantRequested.load() || assistantInProgress.load() || assistantResultReady.load();
+}
+
+void submitAssistantQuestion() {
+  if (assistantBusy()) return;
+  assistantInput.trim();
+  if (!assistantInput.length()) return;
+  assistantQuestion = assistantInput;
+  assistantInput = "";
+  assistantKeyboard = false;
+  assistantRadarContext = "Trafic affiché : " + String(trafficLive ? visibleAircraftCount() : 0) +
+                          " appareils dans un rayon de " + String(radarRangeKm) + " kilomètres.";
+  if (followingPlane) assistantRadarContext += " Vol suivi : " + String(trackedCallsign) + ".";
+  assistantAnswer[0] = '\0';
+  assistantScroll = 0;
+  assistantMaxScroll = 0;
+  strlcpy(assistantStatus, "GEMINI REFLECHIT...", sizeof(assistantStatus));
+  assistantRequested.store(true);
+}
+
+void applyAssistantReply() {
+  if (!assistantResultReady.load()) return;
+  copyFrenchForScreen(assistantAnswer, sizeof(assistantAnswer), assistantResult.c_str());
+  strlcpy(assistantStatus, assistantResultStatus, sizeof(assistantStatus));
+  assistantResultReady.store(false);
+}
+
 void geminiTestTask(void*) {
   for (;;) {
-    if (anecdoteRequested && !anecdoteInProgress) {
+    if (assistantRequested.load()) {
+      assistantInProgress.store(true);
+      assistantRequested.store(false);
+      fetchAssistantReply();
+      assistantResultReady.store(true);
+      assistantInProgress.store(false);
+    } else if (anecdoteRequested && !anecdoteInProgress) {
       const AnecdoteRequest plane = pendingAnecdote;
       anecdoteRequested = false;
       anecdoteInProgress = true;
@@ -3868,8 +4535,10 @@ void startEnrichTask() {
 }
 
 void requestTrafficFetch() {
-  if (trafficFetchInProgress || trafficFetchRequested) return;
-  trafficFetchRequested = true;
+  if (trafficFetchRequested.load() || trafficFetchInProgress.load() || trafficResultReady.load()) return;
+  trafficQuery = {radarLat, radarLon, radarRangeKm, mapGeneration, {}};
+  if (followingPlane) strlcpy(trafficQuery.trackedHex, trackedHex, sizeof(trafficQuery.trackedHex));
+  trafficFetchRequested.store(true);
 }
 
 void requestMapFetch() {
@@ -3877,7 +4546,8 @@ void requestMapFetch() {
 }
 
 void requestPlaneEnrich(int index) {
-  if (!trafficLive || index < 0 || index >= livePlaneCount) return;
+  if (!trafficLive || index < 0 || index >= livePlaneCount || !livePlanes[index].hex[0] ||
+      enrichRequested.load() || enrichInProgress.load() || enrichResultReady.load()) return;
   if (livePlanes[index].enriched) {
     const bool photoMissing = !strcmp(livePlanes[index].photo, "PHOTO KO") ||
                               (!strcmp(livePlanes[index].photo, "PHOTO OK") &&
@@ -3886,7 +4556,8 @@ void requestPlaneEnrich(int index) {
     livePlanes[index].enriched = false;
   }
   copyClean(livePlanes[index].photo, sizeof(livePlanes[index].photo), "INFO...", "INFO...");
-  enrichRequestedPlane = index;
+  enrichRequest = livePlanes[index];
+  enrichRequested.store(true);
 }
 
 }  // namespace
@@ -3915,6 +4586,8 @@ void setup() {
   loadWifiSettings();
   loadJokeHistory();
   loadLocationSettings();
+  applyBacklight();
+  drawBootCredit();
   connectWifi();
   statusServer.on("/status", HTTP_GET, handleStatus);
   statusServer.on("/audio", HTTP_GET, handleAudioPage);
@@ -3932,6 +4605,8 @@ void setup() {
   startGeminiTask();
   requestGeminiTest();
   bootMs = millis();
+  navActivity = bootMs;
+  if (setupPortalActive && WiFi.status() != WL_CONNECTED) appView = AppView::Settings;
   printStatus();
   loadAudioSettings();
   // L'audio démarre plus tard dans loop() : l'OTA reste joignable même si l'I2S plante.
@@ -3994,14 +4669,7 @@ void loop() {
     setupServer.handleClient();
   }
 
-  if (wifiReconnectAtMs && now >= wifiReconnectAtMs) {
-    wifiReconnectAtMs = 0;
-    WiFi.mode(WIFI_AP_STA);
-    WiFi.disconnect(false);
-    delay(50);
-    WiFi.begin(activeWifiSsid(), activeWifiPassword());
-    Serial.printf("[WIFI] Reconnexion avec SSID stocke: %s\n", activeWifiSsid());
-  }
+  serviceWifi(now);
 
   if (now - lastStatusMs >= 15000) {
     lastStatusMs = now;
@@ -4015,19 +4683,18 @@ void loop() {
     requestMapFetch();
   }
 
-  if (WiFi.status() == WL_CONNECTED && now - bootMs >= 3000 &&
-      (lastTrafficFetchMs == 0 || now - lastTrafficFetchMs >= (trafficFetchFailed ? 5000U : 20000U))) {
-    lastTrafficFetchMs = now;
+  applyTrafficResult();
+  expireTraffic(millis());
+  applyEnrichedPlane();
+  applyAssistantReply();
+  if (WiFi.status() == WL_CONNECTED && !mapDragging && now - bootMs >= 3000 &&
+      (lastTrafficFetchMs == 0 || millis() - lastTrafficFetchMs >= (trafficFetchFailed ? kTrafficRetryMs : kTrafficIntervalMs))) {
     requestTrafficFetch();
   } else if (WiFi.status() != WL_CONNECTED && trafficLive) {
-    trafficFetchRequested = false;
     trafficLive = false;
+    trackedVisible = false;
     livePlaneCount = 0;
     selectedPlane = -1;
-  }
-
-  if (trafficFrameDirty) {
-    trafficFrameDirty = false;
   }
 
   if (now - lastTrafficAnimationMs >= 80) {
@@ -4046,7 +4713,7 @@ void loop() {
     pollImu();
   }
 
-  if (now - lastRadarMs >= 16) {
+  if (now - bootMs >= 1700 && now - lastRadarMs >= 16) {
     const uint32_t elapsedMs = lastRadarMs == 0 ? 16 : now - lastRadarMs;
     lastRadarMs = now;
     sweepDeg += min<uint32_t>(elapsedMs, 80) * 0.115f;
