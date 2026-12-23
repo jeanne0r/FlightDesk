@@ -1089,8 +1089,10 @@ bool fetchTilePng(int z, int x, int y, int screenX, int screenY) {
     char url[96];
     snprintf(url, sizeof(url), "https://tile.openstreetmap.org/%d/%d/%d.png", z, x, y);
     WiFiClientSecure client;
+    client.setHandshakeTimeout(8);
     client.setInsecure();
     HTTPClient http;
+    http.setConnectTimeout(5000);
     http.setUserAgent("FlightDesk/0.3 (+https://github.com/jeanne0r/FlightDesk)");
     http.setTimeout(8000);
     if (!http.begin(client, url)) return false;
@@ -1441,8 +1443,10 @@ bool fetchTrafficPayload(int index, const char* url, size_t& payloadLength) {
   trafficLimitDuration[index] = 0;
   if (!trafficPayloadBuffer) return false;
   WiFiClientSecure client;
+  client.setHandshakeTimeout(8);
   client.setInsecure();
   HTTPClient http;
+  http.setConnectTimeout(5000);
   http.setUserAgent("FlightDesk/0.2 (https://github.com/jeanne0r/FlightDesk)");
   http.setTimeout(12000);
   if (!http.begin(client, url)) {
@@ -1720,10 +1724,13 @@ void applyTrafficResult() {
 }
 
 bool httpsGetJson(const char* url, JsonDocument& doc) {
+  NetworkLease lease(NetworkWork::Enrichment);
   if (WiFi.status() != WL_CONNECTED) return false;
   WiFiClientSecure client;
+  client.setHandshakeTimeout(8);
   client.setInsecure();
   HTTPClient http;
+  http.setConnectTimeout(5000);
   http.setUserAgent("FlightDesk/0.2 (https://github.com/jeanne0r/FlightDesk)");
   http.setTimeout(7000);
   if (!http.begin(client, url)) {
@@ -1771,13 +1778,16 @@ String photoResizeUrl(const char* source) {
 }
 
 bool downloadSelectedPhoto(const char* url) {
+  NetworkLease lease(NetworkWork::Enrichment);
   if (!url || !*url || !jpegBuffer || !stagingPhotoFrame || WiFi.status() != WL_CONNECTED) return false;
   String httpsUrl = url;
   if (httpsUrl.startsWith("http://")) httpsUrl = "https://" + httpsUrl.substring(7);
   if (!httpsUrl.startsWith("https://")) return false;
   WiFiClientSecure client;
+  client.setHandshakeTimeout(8);
   client.setInsecure();
   HTTPClient http;
+  http.setConnectTimeout(5000);
   http.setUserAgent("FlightDesk/0.3 (https://github.com/jeanne0r/FlightDesk)");
   http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
   http.setTimeout(5500);
@@ -3087,8 +3097,10 @@ void testGeminiConnection() {
   }
 
   WiFiClientSecure client;
+  client.setHandshakeTimeout(8);
   client.setCACert(kGoogleRoots);
   HTTPClient http;
+  http.setConnectTimeout(5000);
   http.setTimeout(12000);
   const bool hasKey = storedGeminiKey[0] != '\0';
   const char* url = hasKey
@@ -3306,8 +3318,10 @@ void fetchSpeech() {
   Buffer response_data(static_cast<uint8_t*>(ps_malloc(capacity)), free);
   if (!response_data) return;
   WiFiClientSecure client;
+  client.setHandshakeTimeout(8);
   client.setCACert(kGoogleRoots);
   HTTPClient http;
+  http.setConnectTimeout(5000);
   http.setTimeout(25000);
   if (!http.begin(client, "https://generativelanguage.googleapis.com/v1beta/interactions")) return;
   http.addHeader("Content-Type", "application/json");
@@ -3408,8 +3422,10 @@ void fetchAircraftAnecdote(const AnecdoteRequest& plane) {
   serializeJson(request, body);
 
   WiFiClientSecure client;
+  client.setHandshakeTimeout(8);
   client.setCACert(kGoogleRoots);
   HTTPClient http;
+  http.setConnectTimeout(5000);
   http.setTimeout(18000);
   if (!http.begin(client, "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent")) {
     copyClean(anecdoteStatus, sizeof(anecdoteStatus), "CONNEXION IMPOSSIBLE", "");
@@ -3538,8 +3554,10 @@ void fetchJoke() {
     serializeJson(request, body);
 
     WiFiClientSecure client;
+    client.setHandshakeTimeout(8);
     client.setCACert(kGoogleRoots);
     HTTPClient http;
+    http.setConnectTimeout(5000);
     http.setTimeout(18000);
     if (!http.begin(client, "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent")) {
       copyClean(jokeStatus, sizeof(jokeStatus), "CONNEXION IMPOSSIBLE", "");
@@ -3606,8 +3624,10 @@ void fetchWeather(double lat, double lon) {
            "https://api.open-meteo.com/v1/forecast?latitude=%.5f&longitude=%.5f&current=temperature_2m,relative_humidity_2m,wind_speed_10m,weather_code&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max&timezone=auto&forecast_days=4",
            lat, lon);
   WiFiClientSecure client;
+  client.setHandshakeTimeout(8);
   client.setInsecure();
   HTTPClient http;
+  http.setConnectTimeout(5000);
   http.setTimeout(12000);
   if (!http.begin(client, url)) {
     copyClean(weatherStatus, sizeof(weatherStatus), "CONNEXION IMPOSSIBLE", "");
@@ -4257,8 +4277,10 @@ bool resolvePostalCode(const char* code, double& lat, double& lon) {
            "https://api3.geo.admin.ch/rest/services/api/SearchServer?searchText=%s&type=locations&origins=zipcode&sr=4326&limit=10",
            code);
   WiFiClientSecure client;
+  client.setHandshakeTimeout(8);
   client.setInsecure();
   HTTPClient http;
+  http.setConnectTimeout(5000);
   http.setUserAgent("FlightDesk/0.2 (https://github.com/jeanne0r/FlightDesk)");
   http.setTimeout(9000);
   if (!http.begin(client, url)) {
@@ -4856,10 +4878,7 @@ void enrichTask(void*) {
     if (enrichRequested.load()) {
       enrichInProgress.store(true);
       enrichRequested.store(false);
-      {
-        NetworkLease lease(NetworkWork::Enrichment);
-        enrichResult = enrichPlane(enrichRequest);
-      }
+      enrichResult = enrichPlane(enrichRequest);
       enrichResultReady.store(true);
       enrichInProgress.store(false);
     }
@@ -4940,8 +4959,10 @@ void fetchAssistantReply() {
   assistantAudio = nullptr;
 
   WiFiClientSecure client;
+  client.setHandshakeTimeout(8);
   client.setCACert(kGoogleRoots);
   HTTPClient http;
+  http.setConnectTimeout(5000);
   http.setTimeout(18000);
   assistantResultStatus = "GEMINI INDISPONIBLE";
   if (assistantId != voiceGeneration) return;
