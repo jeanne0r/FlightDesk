@@ -2,7 +2,7 @@
 
 #include <math.h>
 #include <atomic>
-#include <base64.h>
+#include <mbedtls/base64.h>
 
 #include "driver/gpio.h"
 #include "soc/soc.h"
@@ -24,7 +24,7 @@ enum class State : uint8_t { Off, Idle, Playing, Recording, Measuring, Error };
 std::atomic<Job> pendingJob{Job::None};
 std::atomic<bool> cancelVoice{false};
 std::atomic<bool> questionReady{false};
-String questionData;
+char* questionData = nullptr;
 int16_t* speechPcm = nullptr;
 size_t speechCount = 0;
 volatile uint16_t pendingFreq = 880;
@@ -234,7 +234,7 @@ void audioTask(void*) {
       case Job::Question: {
         state = State::Recording;
         const size_t count = readMic(recordBuffer, kAudioSampleRate * 3);
-        questionData = "";
+        questionData = nullptr;
         if (count && !cancelVoice.load() && lastRmsDbfs > -65.0f) {
           int64_t sum = 0;
           for (size_t i = 0; i < count; ++i) sum += recordBuffer[i];
@@ -243,7 +243,16 @@ void audioTask(void*) {
           for (size_t i = 0; i < count; ++i) peak = max(peak, abs(recordBuffer[i] - dc));
           const float gain = min(12.0f, 24000.0f / peak);
           for (size_t i = 0; i < count; ++i) recordBuffer[i] = (recordBuffer[i] - dc) * gain;
-          questionData = base64::encode(reinterpret_cast<uint8_t*>(recordBuffer), count * 2);
+          const size_t capacity = 4 * ((count * sizeof(int16_t) + 2) / 3) + 1;
+          questionData = static_cast<char*>(heap_caps_malloc(capacity, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+          size_t encodedLength = 0;
+          if (!questionData || mbedtls_base64_encode(reinterpret_cast<uint8_t*>(questionData),
+                  capacity, &encodedLength, reinterpret_cast<const uint8_t*>(recordBuffer),
+                  count * sizeof(int16_t)) != 0) {
+            free(questionData);
+            questionData = nullptr;
+            lastError = "question alloc/encode";
+          }
         }
         memset(recordBuffer, 0, kAudioSampleRate * 3 * sizeof(int16_t));
         questionReady.store(true);
@@ -404,9 +413,10 @@ bool audioCaptureQuestion() {
   return request(Job::Question, 0, 0);
 }
 
-bool audioTakeQuestion(String& encoded) {
+bool audioTakeQuestion(char*& encoded) {
   if (!questionReady.load()) return false;
-  encoded = std::move(questionData);
+  encoded = questionData;
+  questionData = nullptr;
   questionReady = false;
   return true;
 }

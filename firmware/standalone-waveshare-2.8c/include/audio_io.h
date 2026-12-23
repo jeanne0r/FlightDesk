@@ -51,6 +51,7 @@ void audioFillStatus(JsonObject out);
 // Captures and playback run on the existing I2S task. A successful submit
 // transfers ownership of the PSRAM playback buffer to that task.
 bool audioCaptureQuestion();
-bool audioTakeQuestion(String& encoded);
+// Ownership of encoded passes to the caller (free), including cancelled jobs.
+bool audioTakeQuestion(char*& encoded);
 bool audioPlaySpeech(int16_t* mono, size_t count);
 void audioCancelVoice();
