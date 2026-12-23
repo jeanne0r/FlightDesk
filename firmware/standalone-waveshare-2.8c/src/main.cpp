@@ -472,6 +472,9 @@ AppView appView = AppView::Radar;
 enum class SpeechState : uint8_t { Idle, Queued, Loading, Complete };
 std::atomic<SpeechState> voiceState{SpeechState::Idle};
 std::atomic<int> voiceHttp{0};
+std::atomic<int> voiceReadCode{0};
+std::atomic<size_t> voiceReceived{0}, voiceDecoded{0};
+std::atomic<const char*> voiceError{""};
 String speechRequest, pendingSpeech, assistantTarget;
 char* assistantAudio = nullptr;
 std::atomic<int> assistantHttp{0};
@@ -3290,6 +3293,10 @@ void fetchSpeech() {
   voiceResult = nullptr;
   voiceSamples = 0;
   voiceHttp = 0;
+  voiceReadCode = 0;
+  voiceReceived = 0;
+  voiceDecoded = 0;
+  voiceError = "prerequisite";
   if (speechId != voiceGeneration || !storedGeminiKey[0] || WiFi.status() != WL_CONNECTED || !ensureTlsClock()) return;
   const String text = speechText(speechRequest);
   JsonDocument request;
@@ -3316,7 +3323,7 @@ void fetchSpeech() {
   constexpr size_t capacity = 4 * (pcmCapacity / 3) + 16384;
   using Buffer = std::unique_ptr<uint8_t, decltype(&free)>;
   Buffer response_data(static_cast<uint8_t*>(ps_malloc(capacity)), free);
-  if (!response_data) return;
+  if (!response_data) { voiceError = "response allocation"; return; }
   WiFiClientSecure client;
   client.setHandshakeTimeout(8);
   client.setCACert(kGoogleRoots);
@@ -3327,19 +3334,31 @@ void fetchSpeech() {
   http.addHeader("Content-Type", "application/json");
   http.addHeader("x-goog-api-key", storedGeminiKey);
   if (speechId != voiceGeneration) { http.end(); return; }
+  voiceError = "HTTP";
   voiceHttp = http.POST(body);
   TrafficPayloadStream payload(reinterpret_cast<char*>(response_data.get()), capacity);
   const int received = voiceHttp == HTTP_CODE_OK ? http.writeToStream(&payload) : -1;
   http.end();
-  if (received <= 0 || size_t(received) != payload.length()) return;
-  Buffer pcm(static_cast<uint8_t*>(ps_malloc(pcmCapacity)), free);
-  if (!pcm) return;
+  voiceReadCode = received;
+  voiceReceived = payload.length();
+  if (received <= 0 || size_t(received) != payload.length()) {
+    voiceError = "response incomplete";
+    return;
+  }
+  // ArduinoJson copies the filtered strings into its PSRAM document before
+  // decoding. Reuse the downloaded buffer for PCM once parsing is complete.
+  const char* decodeError = "";
   const size_t pcm_size = decodeVoiceResponse(response_data.get(), payload.length(),
-                                               pcm.get(), pcmCapacity);
+                                               response_data.get(), pcmCapacity, decodeError);
+  voiceError = decodeError;
+  voiceDecoded = pcm_size;
   if (!pcm_size || pcm_size % sizeof(int16_t)) return;
 
-  voiceResult = reinterpret_cast<int16_t*>(pcm.release());
+  voiceResult = reinterpret_cast<int16_t*>(response_data.release());
   voiceSamples = resampleVoice(voiceResult, pcm_size / 2);
+  void* shrunk = heap_caps_realloc(voiceResult, voiceSamples * sizeof(int16_t),
+                                  MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  if (shrunk) voiceResult = static_cast<int16_t*>(shrunk);
 }
 
 void requestSelectedAnecdote() {
@@ -3926,6 +3945,10 @@ void handleStatus() {
   doc["nav_auto_hide"] = autoNav.load();
   doc["male_voice"] = maleVoice.load();
   doc["voice_http_code"] = voiceHttp.load();
+  doc["voice_received_bytes"] = voiceReceived.load();
+  doc["voice_read_code"] = voiceReadCode.load();
+  doc["voice_decoded_bytes"] = voiceDecoded.load();
+  doc["voice_error"] = voiceError.load();
   doc["voice_turns"] = assistantTurnCount;
   doc["assistant_http_code"] = assistantHttp.load();
   doc["heap_free"] = heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
@@ -4566,7 +4589,11 @@ void serviceVoice() {
     if (speechId == voiceGeneration && audioReady()) {
       playing = audioPlaySpeech(voiceResult, voiceSamples);
       if (playing) voiceResult = nullptr;
-      else { voiceNotice = "VOIX INDISPONIBLE"; noticeUntil = millis() + 4000; }
+      else {
+        if (voiceResult && voiceSamples) voiceError = "playback busy";
+        voiceNotice = "VOIX INDISPONIBLE";
+        noticeUntil = millis() + 4000;
+      }
     }
     free(voiceResult);
     voiceResult = nullptr;
