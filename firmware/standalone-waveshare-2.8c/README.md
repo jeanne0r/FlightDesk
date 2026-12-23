@@ -42,8 +42,11 @@ Gemini lit les réponses, anecdotes et gags. **ÉCOUTER** relance la lecture
 ou lit les prévisions météo. **STOP** interrompt la lecture. Les indications
 colorées sur l’écran signalent l’écoute, la préparation et la lecture.
 Le firmware ne pilote pas les LED internes propres à la Ball. La synthèse
-vocale conserve les accents et emploie les nombres vaudois. L’audio reçu à
-24 kHz est converti à 16 kHz pour le pilote I2S de la Waveshare.
+vocale conserve les accents et emploie les nombres vaudois. L’audio arrive en
+flux à 24 kHz, est converti à 16 kHz et se lit pendant le téléchargement.
+
+**RÉGL → PREFS → ROTATION** tourne l’écran au degré près, tactile compris.
+Hors 0°, l’affichage est plus lent. Secours : `http://<ip>:8081/display/rotation?deg=0`.
 
 La carte utilise les données [OpenStreetMap](https://www.openstreetmap.org/copyright),
 distribuées sous licence ODbL. Le trafic provient dans l'ordre d'[adsb.fi](https://adsb.fi/),
@@ -78,6 +81,7 @@ GPIO44 (depuis le micro, J9 RXD).
 - Au démarrage de l'audio, `/status` → `audio.clock_lines` indique si GPIO19/20 sont libres.
   « BCLK et LRCLK reliees » : un chargeur, un câble de données ou un pont entre fils relie
   D+ et D-. Le son peut alors grésiller par moments à tous les volumes, bip compris.
+- `/audio/lines` refait cette mesure sans redémarrer.
 - Diagnostic : `/audio/loopback?f=1000&ms=1000` joue une note en enregistrant le micro, puis
   `/audio/capture` rend le PCM brut (16 bits, 16 kHz). `/audio/drive?clk=0..3&data=0..3`
   règle la force des sorties jusqu'au redémarrage. `/audio/voice` lit une phrase fixe par

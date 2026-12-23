@@ -44,6 +44,7 @@ bool audioRequestLevel(uint32_t durationMs);
 // Autotest : note jouee et captee simultanement, sans envoi hors de l'appareil.
 bool audioRequestLoopback(uint16_t frequencyHz, uint32_t durationMs);
 const int16_t* audioLoopbackCapture(size_t& count);  // nullptr si aucune capture
+bool audioRequestLinesCheck();                       // refait la mesure clock_lines
 void audioSetDrive(uint8_t clock, uint8_t data);     // force des sorties, 0..3
 
 void audioSetVolume(uint8_t percent);  // 0..100
@@ -53,10 +54,15 @@ bool audioBusy();
 
 void audioFillStatus(JsonObject out);
 
-// Captures and playback run on the existing I2S task. A successful submit
-// transfers ownership of the PSRAM playback buffer to that task.
+// Captures and playback run on the existing I2S task.
 bool audioCaptureQuestion();
 // Ownership of encoded passes to the caller (free), including cancelled jobs.
 bool audioTakeQuestion(char*& encoded);
-bool audioPlaySpeech(int16_t* mono, size_t count);
+// Lecture vocale en flux : Begin rend le tampon PCM 16 kHz (nullptr si occupe), Written
+// annonce le total d'echantillons deja ecrits, Play lance la lecture, End clot le flux.
+int16_t* audioSpeechBegin(size_t& capacity);
+void audioSpeechWritten(size_t samples);
+void audioSpeechEnd();
+bool audioSpeechPlay();
+bool audioSpeechPlaying();
 void audioCancelVoice();

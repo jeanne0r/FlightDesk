@@ -18,15 +18,21 @@ constexpr i2s_port_t kPort = I2S_NUM_0;
 constexpr size_t kBlockFrames = 256;                     // trames stéréo par bloc
 constexpr size_t kRecordCapacity = kAudioSampleRate * kAudioMaxRecordMs / 1000;
 
-enum class Job : uint8_t { None, Tone, Chime, Echo, Level, Question, Speech, Loopback };
+enum class Job : uint8_t { None, Tone, Chime, Echo, Level, Question, Speech, Loopback, Lines };
 enum class State : uint8_t { Off, Idle, Playing, Recording, Measuring, Error };
 
 std::atomic<Job> pendingJob{Job::None};
 std::atomic<bool> cancelVoice{false};
 std::atomic<bool> questionReady{false};
 char* questionData = nullptr;
+// Voix lue pendant son telechargement : la tache reseau remplit, la tache audio lit.
+// Tampon alloue une fois et garde, donc jamais libere sous les pieds de l'autre tache.
+constexpr size_t kSpeechCapacity = kAudioSampleRate * 55;
+constexpr size_t kSpeechRebuffer = kAudioSampleRate / 2;
 int16_t* speechPcm = nullptr;
-size_t speechCount = 0;
+std::atomic<size_t> speechWritten{0};
+std::atomic<bool> speechDone{true};
+std::atomic<uint32_t> speechStalls{0};
 std::atomic<size_t> loopbackSamples{0};  // capture d'autotest disponible dans recordBuffer
 uint8_t clockDrive = 3, dataDrive = 2;   // 0 = 5 mA ... 3 = 40 mA (valeurs par defaut du S3)
 volatile uint16_t pendingFreq = 880;
@@ -265,6 +271,28 @@ void applyDrive() {
   gpio_set_drive_capability(static_cast<gpio_num_t>(kAudioPinDout), static_cast<gpio_drive_cap_t>(dataDrive));
 }
 
+bool routePins() {
+  i2s_pin_config_t pins = {};
+  pins.mck_io_num = I2S_PIN_NO_CHANGE;
+  pins.bck_io_num = kAudioPinBclk;
+  pins.ws_io_num = kAudioPinLrclk;
+  pins.data_out_num = kAudioPinDout;
+  pins.data_in_num = kAudioPinDin;
+  if (i2s_set_pin(kPort, &pins) != ESP_OK) return false;
+  applyDrive();
+  return true;
+}
+
+// Refait le test des horloges sans redemarrer, puis rend les broches a l'I2S.
+void recheckLines() {
+  i2s_stop(kPort);
+  gpio_reset_pin(static_cast<gpio_num_t>(kAudioPinBclk));
+  gpio_reset_pin(static_cast<gpio_num_t>(kAudioPinLrclk));
+  checkClockLines();
+  if (!routePins()) lastError = "i2s_set_pin";
+  i2s_start(kPort);
+}
+
 void runEcho(uint32_t ms) {
   if (!recordBuffer) {
     lastError = "no record buffer";
@@ -295,6 +323,28 @@ void runEcho(uint32_t ms) {
   writeSilence(80);
 }
 
+void playSpeechStream() {
+  size_t position = 0;
+  while (!cancelVoice.load()) {
+    const bool done = speechDone.load();  // lire avant speechWritten
+    const size_t available = speechWritten.load() - position;
+    if (!available) {
+      if (done) break;
+      // Reseau en retard : l'I2S joue du silence, on reprend avec une petite reserve.
+      ++speechStalls;
+      while (!cancelVoice.load() && !speechDone.load() &&
+             speechWritten.load() - position < kSpeechRebuffer) {
+        vTaskDelay(pdMS_TO_TICKS(10));
+      }
+      continue;
+    }
+    const size_t count = min(kBlockFrames, available);
+    if (!writeMono(speechPcm + position, count, 1.0f)) break;
+    position += count;
+  }
+  writeSilence(100);
+}
+
 void audioTask(void*) {
   for (;;) {
     const Job job = pendingJob;
@@ -316,6 +366,10 @@ void audioTask(void*) {
         playTone(988, 110);
         playTone(1319, 160);
         writeSilence(40);
+        break;
+      case Job::Lines:
+        state = State::Measuring;
+        recheckLines();
         break;
       case Job::Loopback:
         state = State::Measuring;
@@ -353,10 +407,7 @@ void audioTask(void*) {
       }
       case Job::Speech:
         state = State::Playing;
-        writeMono(speechPcm, speechCount, 1.0f);
-        writeSilence(100);
-        free(speechPcm);
-        speechPcm = nullptr;
+        playSpeechStream();
         break;
       case Job::Level:
         state = State::Measuring;
@@ -440,19 +491,12 @@ bool audioBegin() {
     return false;
   }
 
-  i2s_pin_config_t pins = {};
-  pins.mck_io_num = I2S_PIN_NO_CHANGE;
-  pins.bck_io_num = kAudioPinBclk;
-  pins.ws_io_num = kAudioPinLrclk;
-  pins.data_out_num = kAudioPinDout;
-  pins.data_in_num = kAudioPinDin;
-  if (i2s_set_pin(kPort, &pins) != ESP_OK) {
+  if (!routePins()) {
     i2s_driver_uninstall(kPort);
     state = State::Error;
     lastError = "i2s_set_pin";
     return false;
   }
-  applyDrive();
   i2s_zero_dma_buffer(kPort);
 
   if (xTaskCreatePinnedToCore(audioTask, "audio", 4096, nullptr, 3, &taskHandle, 0) != pdPASS) {
@@ -485,6 +529,8 @@ bool audioRequestLoopback(uint16_t frequencyHz, uint32_t durationMs) {
   return request(Job::Loopback, constrain(frequencyHz, 100, 6000), constrain(durationMs, 200UL, 4000UL));
 }
 
+bool audioRequestLinesCheck() { return request(Job::Lines, 0, 0); }
+
 const int16_t* audioLoopbackCapture(size_t& count) {
   count = audioBusy() ? 0 : loopbackSamples.load();
   return count ? recordBuffer : nullptr;
@@ -515,6 +561,7 @@ void audioFillStatus(JsonObject out) {
   out["clock_lines"] = clockLines;
   out["clock_drive"] = clockDrive;
   out["data_drive"] = dataDrive;
+  out["speech_stalls"] = speechStalls.load();
   out["i2s_errors"] = i2sErrors;
   out["error"] = lastError;
   out["pins"] = "BCLK=19 LRCLK=20 DOUT=43 DIN=44";
@@ -534,13 +581,24 @@ bool audioTakeQuestion(char*& encoded) {
   return true;
 }
 
-bool audioPlaySpeech(int16_t* mono, size_t count) {
-  if (!ready || !mono || !count || audioBusy()) return false;
-  speechPcm = mono;
-  speechCount = count;
+int16_t* audioSpeechBegin(size_t& capacity) {
+  if (!ready || audioBusy()) return nullptr;
+  if (!speechPcm) {
+    speechPcm = static_cast<int16_t*>(heap_caps_malloc(kSpeechCapacity * sizeof(int16_t),
+                                                       MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+  }
+  capacity = speechPcm ? kSpeechCapacity : 0;
+  speechWritten = 0;
+  speechStalls = 0;
+  speechDone = false;
   cancelVoice = false;
-  return request(Job::Speech, 0, 0);
+  return speechPcm;
 }
+
+void audioSpeechWritten(size_t samples) { speechWritten = samples; }
+void audioSpeechEnd() { speechDone = true; }
+bool audioSpeechPlay() { return request(Job::Speech, 0, 0); }
+bool audioSpeechPlaying() { return pendingJob == Job::Speech; }
 
 void audioCancelVoice() {
   cancelVoice = true;

@@ -15,7 +15,9 @@
 #include <esp_system.h>
 #include <esp_attr.h>
 #include <freertos/semphr.h>
-#include "voice_response.h"
+#include "speech_stream.h"
+#include "voice_resampler.h"
+#include "rotate_frame.h"
 
 #include "driver/spi_master.h"
 #include "esp_heap_caps.h"
@@ -294,6 +296,10 @@ constexpr int kPhotoH = 70;
 constexpr int kPhotoZoomW = 336;
 constexpr int kPhotoZoomH = 224;
 uint8_t backlightPercent = 78;
+int screenRotation = 0;             // degres, sens horaire
+FrameRotation screenTransform(480, 0);
+bool rotationOpen = false;
+uint32_t frameMs = 0, presentMs = 0;  // durees moyennes d'une image et de son envoi
 std::atomic<bool> trashJokes{false};
 std::atomic<bool> openAssistant{true};
 bool preferencesOpen = false;
@@ -483,6 +489,10 @@ std::atomic<SpeechState> voiceState{SpeechState::Idle};
 std::atomic<int> voiceHttp{0};
 std::atomic<int> voiceReadCode{0};
 std::atomic<size_t> voiceReceived{0}, voiceDecoded{0};
+// Durees : attente du reseau, reponse HTTP, premier son, fin du flux (depuis la demande).
+std::atomic<uint32_t> voiceWaitMs{0}, voiceReplyMs{0}, voiceFirstMs{0}, voiceTotalMs{0};
+std::atomic<bool> voiceStarted{false};
+char voiceDetail[200] = "";  // message d'erreur renvoye par Gemini
 std::atomic<const char*> voiceError{""};
 String speechRequest, pendingSpeech, assistantTarget;
 char* assistantAudio = nullptr;
@@ -492,8 +502,6 @@ std::atomic<bool> jokeDone{false}, detailDone{false};
 bool speakJoke = false, speakDetail = false, capturing = false, playing = false;
 std::atomic<uint32_t> voiceGeneration{0};
 uint32_t speechId = 0, assistantId = 0;
-int16_t* voiceResult = nullptr;
-size_t voiceSamples = 0;
 const char* voiceNotice = "";
 uint32_t noticeUntil = 0;
 bool speechBusy() {
@@ -522,6 +530,9 @@ void restartBoard() {
   rtcPlannedRestart = kNetworkMarker;
   rtcResetReason = ESP_RST_SW;
   rtcResetMarker = kNetworkMarker;
+  // Previent la box : sinon elle garde l'ancienne session et peut refuser la nouvelle.
+  WiFi.disconnect(true);
+  delay(150);
   software_reset();
   while (true) {}
 }
@@ -706,6 +717,7 @@ bool readTouch(uint16_t& x, uint16_t& y, bool& updated) {
   y = static_cast<uint16_t>(data[4] << 8 | data[3]);
   if (x >= kWidth) x = kWidth - 1;
   if (y >= kHeight) y = kHeight - 1;
+  screenTransform.touch(x, y);
   return true;
 }
 
@@ -2282,6 +2294,22 @@ void drawMenuPanel(uint16_t green, uint16_t text, uint16_t panel) {
     drawAssistantKeyboard(green, text);
     return;
   }
+  if (appView == AppView::Settings && preferencesOpen && rotationOpen) {
+    fillRoundRect(72, 96, 336, 276, 22, rgb565(8, 20, 24));
+    drawRoundRect(72, 96, 336, 276, 22, green);
+    drawTextCentered(240, 120, "ROTATION ECRAN", green, 2);
+    char angle[16];
+    snprintf(angle, sizeof(angle), "%d DEGRES", screenRotation);
+    drawTextCentered(240, 162, angle, text, 2);
+    const char* steps[] = {"-10", "-1", "+1", "+10"};
+    const char* presets[] = {"0", "90", "180", "270"};
+    for (int i = 0; i < 4; ++i) {
+      drawButton(100 + i * 72, 200, 64, 42, steps[i], green, text);
+      drawButton(100 + i * 72, 256, 64, 42, presets[i], green, text);
+    }
+    drawButton(177, 322, 126, 32, "RETOUR", green, text);
+    return;
+  }
   if (appView == AppView::Settings && preferencesOpen) {
     fillRoundRect(72, 96, 336, 276, 22, rgb565(8, 20, 24));
     drawRoundRect(72, 96, 336, 276, 22, green);
@@ -2289,7 +2317,10 @@ void drawMenuPanel(uint16_t green, uint16_t text, uint16_t panel) {
     drawButton(100, 148, 280, 32, trashJokes.load() ? "GAGS LOURDS" : "GAGS DOUX", green, text);
     drawButton(100, 184, 280, 32, openAssistant.load() ? "IA LIBRE" : "IA AVIATION", green, text);
     drawButton(100, 220, 280, 32, autoNav.load() ? "BARRE AUTO" : "BARRE FIXE", green, text);
-    drawButton(100, 256, 280, 32, maleVoice.load() ? "VOIX HOMME" : "VOIX FEMME", green, text);
+    drawButton(100, 256, 136, 32, maleVoice.load() ? "VOIX HOMME" : "VOIX FEMME", green, text);
+    char rotation[20];
+    snprintf(rotation, sizeof(rotation), "ROTATION %d", screenRotation);
+    drawButton(244, 256, 136, 32, rotation, green, text);
     drawButton(100, 292, 47, 32, "-", green, text);
     drawButton(333, 292, 47, 32, "+", green, text);
     char volume[24];
@@ -2715,6 +2746,61 @@ void drawAircraftSymbol(int index, uint16_t color, uint16_t accent) {
   stroke(-length + 2, -length / 3, -length + 3, length / 3);
 }
 
+// Le coeur 0 calcule une bande sur deux ; seule la boucle principale parle a l'ecran.
+constexpr int kStripRows = 8;
+uint16_t* rotationStrips[2] = {};
+TaskHandle_t rotationTask = nullptr, rotationOwner = nullptr;
+volatile int rotationTop = 0;
+
+void rotationWorker(void*) {
+  for (;;) {
+    ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+    screenTransform.strip(frame, rotationStrips[1], rotationTop, kStripRows);
+    xTaskNotifyGive(rotationOwner);
+  }
+}
+
+bool prepareRotation() {
+  if (rotationTask) return true;
+  for (auto& strip : rotationStrips) {
+    if (!strip) strip = static_cast<uint16_t*>(heap_caps_malloc(kWidth * kStripRows * sizeof(uint16_t),
+                                                                MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+    if (!strip) return false;
+  }
+  rotationOwner = xTaskGetCurrentTaskHandle();
+  return xTaskCreatePinnedToCore(rotationWorker, "rotation", 3072, nullptr, 2, &rotationTask, 0) == pdPASS;
+}
+
+void presentFrame() {
+  const uint32_t started = millis();
+  if (!screenRotation || !prepareRotation()) {
+    esp_lcd_panel_draw_bitmap(lcdPanel, 0, 0, kWidth, kHeight, frame);
+  } else {
+    for (int y = 0; y < kHeight; y += 2 * kStripRows) {
+      rotationTop = y + kStripRows;
+      xTaskNotifyGive(rotationTask);
+      screenTransform.strip(frame, rotationStrips[0], y, kStripRows);
+      ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+      esp_lcd_panel_draw_bitmap(lcdPanel, 0, y, kWidth, y + kStripRows, rotationStrips[0]);
+      esp_lcd_panel_draw_bitmap(lcdPanel, 0, y + kStripRows, kWidth, y + 2 * kStripRows, rotationStrips[1]);
+    }
+  }
+  static uint32_t lastPresent = 0;
+  const uint32_t now = millis();
+  presentMs = (presentMs * 7 + (now - started)) / 8;
+  if (lastPresent) frameMs = (frameMs * 7 + min<uint32_t>(now - lastPresent, 1000)) / 8;
+  lastPresent = now;
+}
+
+void setScreenRotation(int degrees, bool save) {
+  screenRotation = ((degrees % 360) + 360) % 360;
+  screenTransform = FrameRotation(kWidth, screenRotation);
+  if (save && prefs.begin("flightdesk", false)) {
+    prefs.putUShort("rotation", screenRotation);
+    prefs.end();
+  }
+}
+
 void drawRadarFrame() {
   if (!frame || !lcdPanel) return;
 
@@ -2808,7 +2894,7 @@ void drawRadarFrame() {
     drawDiagnostics(green, text, panel);
   }
 
-  esp_lcd_panel_draw_bitmap(lcdPanel, 0, 0, kWidth, kHeight, frame);
+  presentFrame();
 }
 
 void applyBacklight() {
@@ -2855,7 +2941,7 @@ void drawBootCredit() {
     drawLine(e - 2, 246, e + 1, 243, text);
     drawLine(e - 2, 247, e + 1, 244, text);
   }
-  esp_lcd_panel_draw_bitmap(lcdPanel, 0, 0, kWidth, kHeight, frame);
+  presentFrame();
 }
 
 bool initDisplay() {
@@ -3294,23 +3380,11 @@ bool ensureTlsClock() {
   return time(nullptr) >= 1700000000;
 }
 
-// The Ball receives 24 kHz mono PCM. Keep the Waveshare I2S clock at 16 kHz.
-// Convert each three input samples to two using a short low-pass filter.
-size_t resampleVoice(int16_t* samples, size_t count) {
-  size_t out = 0;
-  int previous = count ? samples[0] : 0;
-  for (size_t i = 0; i + 2 < count; i += 3) {
-    const int a = samples[i], b = samples[i+1], c = samples[i+2];
-    samples[out++] = (previous + 2*a + b) / 4;
-    samples[out++] = (b + c) / 2;
-    previous = c;
-  }
-  return out;
-}
-
 void fetchSpeech() {
-  voiceResult = nullptr;
-  voiceSamples = 0;
+  const uint32_t started = millis();
+  voiceStarted = false;
+  voiceDetail[0] = '\0';
+  voiceReplyMs = voiceFirstMs = voiceTotalMs = 0;
   voiceHttp = 0;
   voiceReadCode = 0;
   voiceReceived = 0;
@@ -3333,64 +3407,89 @@ void fetchSpeech() {
                        "Prononce les nombres vaudois tels qu’ils sont écrits.";
   request["response_format"]["type"] = "audio";
   request["response_format"]["mime_type"] = "audio/l16";
+  // En flux, l'API refuse 16 kHz (HTTP 400) : conversion locale au fil de l'eau.
   request["response_format"]["sample_rate"] = 24000;
+  request["stream"] = true;
   request["generation_config"]["speech_config"].add<JsonObject>()["voice"] = maleVoice.load() ? "Charon" : "Kore";
   String body;
   serializeJson(request, body);
 
-  constexpr size_t pcmCapacity = 1200 * 1024;
-  constexpr size_t capacity = 4 * (pcmCapacity / 3) + 16384;
-  using Buffer = std::unique_ptr<uint8_t, decltype(&free)>;
-  Buffer response_data(static_cast<uint8_t*>(ps_malloc(capacity)), free);
-  if (!response_data) { voiceError = "response allocation"; return; }
+  size_t capacity = 0;
+  int16_t* pcm = audioSpeechBegin(capacity);
+  if (!pcm) { voiceError = "audio busy"; return; }
+  // Une annulation arrivee avant Begin y a ete effacee : on la revoit ici.
+  if (speechId != voiceGeneration) { audioSpeechEnd(); return; }
+
   WiFiClientSecure client;
   client.setHandshakeTimeout(8);
   client.setCACert(kGoogleRoots);
   HTTPClient http;
   http.setConnectTimeout(5000);
   http.setTimeout(25000);
-  // Request a connection-close response without chunked transfer framing.
+  // HTTP/1.0 : reponse sans decoupage "chunked", close a la fin du flux.
   http.useHTTP10(true);
   http.setReuse(false);
-  if (!http.begin(client, "https://generativelanguage.googleapis.com/v1beta/interactions")) return;
+  voiceError = "HTTP";
+  if (!http.begin(client, "https://generativelanguage.googleapis.com/v1beta/interactions")) {
+    audioSpeechEnd();
+    return;
+  }
   http.addHeader("Content-Type", "application/json");
   http.addHeader("Accept-Encoding", "identity");
   http.addHeader("x-goog-api-key", storedGeminiKey);
-  if (speechId != voiceGeneration) { http.end(); return; }
-  voiceError = "HTTP";
   voiceHttp = http.POST(body);
-  TrafficPayloadStream payload(reinterpret_cast<char*>(response_data.get()), capacity);
-  const int expected = http.getSize();
-  const int received = voiceHttp == HTTP_CODE_OK ? http.writeToStream(&payload) : -1;
-  http.end();
-  voiceReadCode = received;
-  voiceReceived = payload.length();
-  // Some servers deliver the complete JSON but the legacy HTTPClient
-  // times out while consuming the final chunk terminator. Validate the
-  // actual body and let the JSON parser reject truncated responses.
-  size_t end = payload.length();
-  while (end && isspace(response_data.get()[end - 1])) --end;
-  const bool complete = voiceHttp == HTTP_CODE_OK && end &&
-      response_data.get()[end - 1] == '}' &&
-      (expected < 0 || payload.length() == static_cast<size_t>(expected));
-  if (!complete) {
-    voiceError = "response incomplete";
+  voiceReplyMs = millis() - started;
+  if (voiceHttp != HTTP_CODE_OK) {
+    if (voiceHttp > 0) copyClean(voiceDetail, sizeof(voiceDetail), http.getString().c_str(), "");
+    http.end();
+    audioSpeechEnd();
     return;
   }
-  // ArduinoJson copies the filtered strings into its PSRAM document before
-  // decoding. Reuse the downloaded buffer for PCM once parsing is complete.
-  const char* decodeError = "";
-  const size_t pcm_size = decodeVoiceResponse(response_data.get(), payload.length(),
-                                               response_data.get(), pcmCapacity, decodeError);
-  voiceError = decodeError;
-  voiceDecoded = pcm_size;
-  if (!pcm_size || pcm_size % sizeof(int16_t)) return;
 
-  voiceResult = reinterpret_cast<int16_t*>(response_data.release());
-  voiceSamples = resampleVoice(voiceResult, pcm_size / 2);
-  void* shrunk = heap_caps_realloc(voiceResult, voiceSamples * sizeof(int16_t),
-                                  MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-  if (shrunk) voiceResult = static_cast<int16_t*>(shrunk);
+  // La lecture commence avec 0,75 s d'avance, pendant que la suite arrive.
+  constexpr size_t kPrebuffer = kAudioSampleRate * 3 / 4;
+  static uint8_t chunk[2048];
+  SpeechStreamParser parser(reinterpret_cast<uint8_t*>(pcm), capacity * sizeof(int16_t));
+  VoiceResampler resampler(pcm);
+  size_t ready = 0;  // echantillons a 16 kHz prets a jouer
+  WiFiClient* stream = http.getStreamPtr();
+  size_t received = 0;
+  uint32_t lastData = millis();
+  bool timedOut = false;
+  while (speechId == voiceGeneration && !parser.completed() && !parser.failed() && !parser.overflow()) {
+    const int available = stream->available();
+    if (available <= 0) {
+      if (!stream->connected()) break;
+      if (millis() - lastData > 15000) { timedOut = true; break; }
+      delay(5);
+      continue;
+    }
+    const int count = stream->read(chunk, min<size_t>(available, sizeof(chunk)));
+    if (count <= 0) break;
+    lastData = millis();
+    received += count;
+    parser.feed(chunk, count);
+    ready = resampler.advance(parser.bytes() / sizeof(int16_t));
+    audioSpeechWritten(ready);
+    if (!voiceStarted && ready >= kPrebuffer && audioSpeechPlay()) {
+      voiceFirstMs = millis() - started;
+      voiceStarted = true;
+    }
+  }
+  audioSpeechEnd();
+  // Phrase plus courte que la reserve de depart.
+  if (!voiceStarted && ready && speechId == voiceGeneration && audioSpeechPlay()) {
+    voiceFirstMs = millis() - started;
+    voiceStarted = true;
+  }
+  http.end();
+  voiceTotalMs = millis() - started;
+  voiceReceived = received;
+  voiceReadCode = static_cast<int>(received);
+  voiceDecoded = parser.bytes();
+  voiceError = parser.failed() ? "stream error" : parser.overflow() ? "too long" :
+               parser.completed() ? (parser.bytes() ? "OK" : "no audio content") :
+               timedOut ? "stream timeout" : speechId != voiceGeneration ? "cancelled" : "stream interrupted";
 }
 
 void requestSelectedAnecdote() {
@@ -3757,6 +3856,7 @@ void loadLocationSettings() {
   radarRangeKm = (savedRange == 20 || savedRange == 50 || savedRange == 100 || savedRange == 250)
                      ? savedRange : 50;
   backlightPercent = constrain(static_cast<int>(prefs.getUChar("brightness", 78)), 10, 100);
+  setScreenRotation(prefs.getUShort("rotation", 0), false);
   trashJokes.store(prefs.getBool("trash_jokes", false));
   openAssistant.store(prefs.getBool("open_assistant", true));
   prefs.end();
@@ -3884,6 +3984,9 @@ void handleStatus() {
   doc["tracked_visible"] = trackedVisible;
   doc["track_points"] = trackCount;
   doc["brightness"] = backlightPercent;
+  doc["rotation"] = screenRotation;
+  doc["frame_ms"] = frameMs;
+  doc["present_ms"] = presentMs;
   doc["trash_jokes"] = trashJokes.load();
   doc["open_assistant"] = openAssistant.load();
   doc["vaud_numbers"] = true;
@@ -3983,7 +4086,13 @@ void handleStatus() {
   doc["voice_received_bytes"] = voiceReceived.load();
   doc["voice_read_code"] = voiceReadCode.load();
   doc["voice_decoded_bytes"] = voiceDecoded.load();
+  JsonObject timing = doc["voice_ms"].to<JsonObject>();
+  timing["wait"] = voiceWaitMs.load();
+  timing["reply"] = voiceReplyMs.load();
+  timing["first_sound"] = voiceFirstMs.load();
+  timing["total"] = voiceTotalMs.load();
   doc["voice_error"] = voiceError.load();
+  doc["voice_detail"] = voiceDetail;
   doc["voice_turns"] = assistantTurnCount;
   doc["assistant_http_code"] = assistantHttp.load();
   doc["heap_free"] = heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
@@ -4026,13 +4135,14 @@ void handleAudioPage() {
             "<button onclick=\"go('tone?f=880&ms=500')\">Bip 880 Hz</button>"
             "<button onclick=\"go('chime')\">Carillon</button>"
             "<button onclick=\"go('echo?ms=3000')\">Echo 3 s (parle apres le bip)</button>"
+            "<button onclick=\"go('lines')\">Tester les fils D+ et D-</button>"
             "<button onclick=\"go('level?ms=500')\">Mesurer le micro</button>"
             "<p>Volume <span id=v></span>%<br>"
             "<input type=range min=0 max=100 id=r onchange=\"go('volume?v='+this.value)\"></p>"
             "<pre id=o>...</pre><script>"
             "function show(j){document.getElementById('o').textContent=JSON.stringify(j.audio||j,null,1);"
             "var a=j.audio||j;var k=a.clock_lines;document.getElementById('l').textContent="
-            "(k&&k!='libres'&&k!='non teste')?'Son deforme probable : '+k+'. Verifier le cable USB (charge seule) et les fils D+/D-.':'';"
+            "(k&&k!='libres'&&k!='non teste')?'Son deforme probable : '+k+'. Verifier les fils D+ et D- (voisins sur J9) et le cable USB.':'';"
             "document.getElementById('v').textContent=a.volume;document.getElementById('r').value=a.volume;"
             "if(a.wiring_confirmed!==undefined){document.getElementById('w').textContent=a.wiring_confirmed?'Cablage confirme':'Audio desactive : cablage a confirmer';"
             "document.getElementById('c').style.display=a.wiring_confirmed?'none':'block'}}"
@@ -4066,6 +4176,8 @@ void handleAudioLoopback() {
   sendAudioResult(audioRequestLoopback(f, ms));
 }
 
+void handleAudioLines() { sendAudioResult(audioRequestLinesCheck()); }
+
 void handleAudioCapture() {
   size_t count = 0;
   const int16_t* pcm = audioLoopbackCapture(count);
@@ -4076,6 +4188,12 @@ void handleAudioCapture() {
   // PCM brut 16 bits mono petit-boutiste, 16 kHz.
   statusServer.send_P(200, "application/octet-stream", reinterpret_cast<const char*>(pcm),
                       count * sizeof(int16_t));
+}
+
+// Secours si l'ecran est illisible : /display/rotation?deg=0..359
+void handleDisplayRotation() {
+  if (statusServer.hasArg("deg")) setScreenRotation(statusServer.arg("deg").toInt(), true);
+  statusServer.send(200, "application/json", String("{\"rotation\":") + screenRotation + "}");
 }
 
 void handleAudioDrive() {
@@ -4197,7 +4315,16 @@ void serviceWifi(uint32_t now) {
   }
   if (WiFi.status() == WL_CONNECTED) {
     wifiLostSinceMs = 0;
-  } else if (!setupPortalActive) {
+  } else if (setupPortalActive) {
+    // Le portail reste ouvert, mais on retente le reseau enregistre tant que personne ne l'utilise.
+    static uint32_t lastRetryMs = 0;
+    if (!wifiTrialStartedMs && !wifiReconnectAtMs && *activeWifiSsid() &&
+        now - lastRetryMs >= 30000 && WiFi.softAPgetStationNum() == 0) {
+      lastRetryMs = now;
+      WiFi.disconnect(false);
+      WiFi.begin(activeWifiSsid(), activeWifiPassword());
+    }
+  } else {
     if (!wifiLostSinceMs) wifiLostSinceMs = now;
     if (now - wifiLostSinceMs >= 15000) {
       startWifiPortal();
@@ -4223,7 +4350,14 @@ void connectWifi() {
 
   Serial.printf("[WIFI] Connexion a %s", ssid);
   const uint32_t started = millis();
-  while (WiFi.status() != WL_CONNECTED && millis() - started < 15000) {
+  bool retried = false;
+  while (WiFi.status() != WL_CONNECTED && millis() - started < 20000) {
+    if (!retried && millis() - started >= 9000) {
+      retried = true;
+      WiFi.disconnect(false);
+      delay(100);
+      WiFi.begin(ssid, password);
+    }
     delay(250);
     Serial.print(".");
   }
@@ -4659,18 +4793,12 @@ void serviceVoice() {
     speakJoke = false;
     if (jokeAnswer[0]) toggleSpeech(spokenJoke);
   }
+  if (speechId == voiceGeneration && voiceStarted && audioSpeechPlaying()) playing = true;
   if (voiceState.load() == SpeechState::Complete) {
-    if (speechId == voiceGeneration && audioReady()) {
-      playing = audioPlaySpeech(voiceResult, voiceSamples);
-      if (playing) voiceResult = nullptr;
-      else {
-        if (voiceResult && voiceSamples) voiceError = "playback busy";
-        voiceNotice = "VOIX INDISPONIBLE";
-        noticeUntil = millis() + 4000;
-      }
+    if (speechId == voiceGeneration && !voiceStarted) {
+      voiceNotice = "VOIX INDISPONIBLE";
+      noticeUntil = millis() + 4000;
     }
-    free(voiceResult);
-    voiceResult = nullptr;
     voiceState = SpeechState::Idle;
   }
   if (pendingSpeech.length() && voiceState.load() == SpeechState::Idle && !audioBusy()) {
@@ -4731,11 +4859,21 @@ void handleTap(uint16_t x, uint16_t y) {
       return;
     }
     if (appView == AppView::Settings) {
+      if (preferencesOpen && rotationOpen) {
+        constexpr int steps[] = {-10, -1, 1, 10};
+        for (int i = 0; i < 4; ++i) {
+          if (inRect(x, y, 100 + i * 72, 200, 64, 42)) { setScreenRotation(screenRotation + steps[i], true); return; }
+          if (inRect(x, y, 100 + i * 72, 256, 64, 42)) { setScreenRotation(i * 90, true); return; }
+        }
+        if (inRect(x, y, 177, 322, 126, 32)) rotationOpen = false;
+        return;
+      }
       if (preferencesOpen) {
         if (inRect(x, y, 100, 148, 280, 32)) togglePreference(trashJokes, "trash_jokes");
         else if (inRect(x, y, 100, 184, 280, 32)) togglePreference(openAssistant, "open_assistant");
         else if (inRect(x, y, 100, 220, 280, 32)) togglePreference(autoNav, "nav_auto_hide");
-        else if (inRect(x, y, 100, 256, 280, 32)) togglePreference(maleVoice, "male_voice");
+        else if (inRect(x, y, 100, 256, 136, 32)) togglePreference(maleVoice, "male_voice");
+        else if (inRect(x, y, 244, 256, 136, 32)) rotationOpen = true;
         else if (inRect(x, y, 100, 292, 47, 32)) changeVolume(-5);
         else if (inRect(x, y, 333, 292, 47, 32)) changeVolume(5);
         else if (inRect(x, y, 177, 329, 126, 32)) preferencesOpen = false;
@@ -5201,7 +5339,9 @@ void geminiTestTask(void*) {
     } else if (voiceState.load() == SpeechState::Queued) {
       voiceState = SpeechState::Loading;
       {
+        const uint32_t queuedAt = millis();
         NetworkLease lease(NetworkWork::Speech);
+        voiceWaitMs = millis() - queuedAt;
         fetchSpeech();
       }
       voiceState = SpeechState::Complete;
@@ -5349,6 +5489,8 @@ void setup() {
   statusServer.on("/audio/chime", HTTP_GET, handleAudioChime);
   statusServer.on("/audio/echo", HTTP_GET, handleAudioEcho);
   statusServer.on("/audio/level", HTTP_GET, handleAudioLevel);
+  statusServer.on("/display/rotation", HTTP_GET, handleDisplayRotation);
+  statusServer.on("/audio/lines", HTTP_GET, handleAudioLines);
   statusServer.on("/audio/loopback", HTTP_GET, handleAudioLoopback);
   statusServer.on("/audio/capture", HTTP_GET, handleAudioCapture);
   statusServer.on("/audio/drive", HTTP_GET, handleAudioDrive);
