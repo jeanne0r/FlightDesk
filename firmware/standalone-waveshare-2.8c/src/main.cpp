@@ -22,6 +22,9 @@
 #endif
 #include "embedded_map.h"
 #include "audio_io.h"
+#ifndef FLIGHTDESK_GIT_REV
+#define FLIGHTDESK_GIT_REV "unknown"
+#endif
 #include "google_roots.h"
 #include "photo_decode.h"
 #include "ui_font.h"
@@ -3055,6 +3058,21 @@ void handleGeminiTest() {
   setupServer.send(303, "text/plain", "");
 }
 
+// Version du câblage audio confirmée par l'utilisateur sur /audio.
+// 2 = BCLK19 LRCLK20 DOUT43 DIN44. Tant que ce n'est pas 2, l'audio ne démarre pas :
+// avec l'ancien câblage (micro sur TXD), l'ESP et le micro piloteraient GPIO43 ensemble.
+constexpr uint8_t kAudioWiringVersion = 2;
+
+bool audioWiringConfirmed() {
+  Preferences audioPrefs;
+  uint8_t v = 0;
+  if (audioPrefs.begin("audio", true)) {
+    v = audioPrefs.getUChar("wiring", 0);
+    audioPrefs.end();
+  }
+  return v == kAudioWiringVersion;
+}
+
 void handleStatus() {
   JsonDocument doc;
   doc["build"] = kBuildName;
@@ -3138,7 +3156,10 @@ void handleStatus() {
                                            !strcmp(p.photo, "PHOTO OK");
     doc["selected"]["enriched"] = p.enriched;
   }
-  audioFillStatus(doc["audio"].to<JsonObject>());
+  doc["git"] = FLIGHTDESK_GIT_REV;
+  JsonObject audioStatus = doc["audio"].to<JsonObject>();
+  audioFillStatus(audioStatus);
+  audioStatus["wiring_confirmed"] = audioWiringConfirmed();
   String body;
   serializeJson(doc, body);
   statusServer.send(200, "application/json", body);
@@ -3164,6 +3185,9 @@ void handleAudioPage() {
             "color:#031009;font-size:18px;font-weight:800}input{width:100%}"
             "pre{background:#07130d;padding:10px;border-radius:10px;white-space:pre-wrap;font-size:13px}"
             "</style><h2>FlightDesk audio</h2>"
+            "<p id=w></p>"
+            "<button id=c style='background:#f0c858' onclick=\"if(confirm('Ampli DIN sur TXD (gris), micro SD sur RXD (marron), rien sur GP0 ?'))"
+            "fetch('/audio/confirm?v=2').then(()=>alert('Confirme, redemarrage'))\">Confirmer le cablage TXD/RXD</button>"
             "<button onclick=\"go('tone?f=880&ms=500')\">Bip 880 Hz</button>"
             "<button onclick=\"go('chime')\">Carillon</button>"
             "<button onclick=\"go('echo?ms=3000')\">Echo 3 s (parle apres le bip)</button>"
@@ -3172,7 +3196,9 @@ void handleAudioPage() {
             "<input type=range min=0 max=100 id=r onchange=\"go('volume?v='+this.value)\"></p>"
             "<pre id=o>...</pre><script>"
             "function show(j){document.getElementById('o').textContent=JSON.stringify(j.audio||j,null,1);"
-            "var a=j.audio||j;document.getElementById('v').textContent=a.volume;document.getElementById('r').value=a.volume}"
+            "var a=j.audio||j;document.getElementById('v').textContent=a.volume;document.getElementById('r').value=a.volume;"
+            "if(a.wiring_confirmed!==undefined){document.getElementById('w').textContent=a.wiring_confirmed?'Cablage confirme':'Audio desactive : cablage a confirmer';"
+            "document.getElementById('c').style.display=a.wiring_confirmed?'none':'block'}}"
             "function go(c){fetch('/audio/'+c).then(r=>r.json()).then(show)}"
             "setInterval(()=>fetch('/status').then(r=>r.json()).then(show),1000)"
             "</script></html>");
@@ -3209,10 +3235,26 @@ void handleAudioVolume() {
   sendAudioResult(true);
 }
 
+void handleAudioConfirm() {
+  if (statusServer.arg("v").toInt() != kAudioWiringVersion) {
+    statusServer.send(400, "text/plain", "version de cablage inattendue");
+    return;
+  }
+  Preferences audioPrefs;
+  if (audioPrefs.begin("audio", false)) {
+    audioPrefs.putUChar("wiring", kAudioWiringVersion);
+    audioPrefs.putUChar("bootfail", 0);
+    audioPrefs.end();
+  }
+  statusServer.send(200, "text/plain", "ok, redemarrage");
+  delay(300);
+  ESP.restart();
+}
+
 void loadAudioSettings() {
   Preferences audioPrefs;
   if (audioPrefs.begin("audio", true)) {
-    audioSetVolume(audioPrefs.getUChar("volume", 60));
+    audioSetVolume(audioPrefs.getUChar("volume", 25));
     audioPrefs.end();
   }
 }
@@ -3881,6 +3923,7 @@ void setup() {
   statusServer.on("/audio/echo", HTTP_GET, handleAudioEcho);
   statusServer.on("/audio/level", HTTP_GET, handleAudioLevel);
   statusServer.on("/audio/volume", HTTP_GET, handleAudioVolume);
+  statusServer.on("/audio/confirm", HTTP_GET, handleAudioConfirm);
   statusServer.begin();
   initOta();
   startTrafficTask();
@@ -3907,6 +3950,10 @@ uint32_t audioStartedAtMs = 0;
 void serviceAudioStart(uint32_t now) {
   if (!audioStartDone && now - bootMs >= kAudioStartDelayMs) {
     audioStartDone = true;
+    if (!audioWiringConfirmed()) {
+      Serial.println("[AUDIO] Desactive : cablage TXD/RXD a confirmer sur /audio");
+      return;
+    }
     Preferences audioPrefs;
     uint8_t fails = 0;
     if (audioPrefs.begin("audio", false)) {

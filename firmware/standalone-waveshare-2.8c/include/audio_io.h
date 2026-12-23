@@ -8,14 +8,18 @@
 // Brochage sur le connecteur 12 broches :
 //   BCLK  -> GPIO19 (D-)   partagé micro SCK + ampli BCLK
 //   LRCLK -> GPIO20 (D+)   partagé micro WS  + ampli LRC
-//   DOUT  -> GPIO0  (GP0)  ampli DIN
-//   DIN   <- GPIO43 (TXD)  micro SD
+//   DOUT  -> GPIO43 (TXD)  ampli DIN
+//   DIN   <- GPIO44 (RXD)  micro SD
+//
+// GPIO0 est abandonné : C23 (1 µF) sur IO0 donne ~22 µs de montée, pour des bits de 0,98 µs.
 //
 // Conséquences :
-//   - l'USB natif (GPIO19/20) n'est plus utilisable (le Type-C passe par le CH343) ;
-//   - GPIO43 est la sortie TX de l'UART0 : le port série est fermé dès que l'audio
-//     démarre. Les diagnostics passent ensuite par http://<ip>:8081/status ;
-//   - ne pas appuyer sur BOOT pendant que le haut-parleur joue (GPIO0 est une sortie).
+//   - GPIO19/20 sont aussi les lignes du port USB-C marqué "USB" : l'alimenter avec un
+//     câble charge seule (sans données), jamais avec un câble data branché à un PC/chargeur ;
+//   - le port USB-C marqué "UART" fait basculer U10 vers le CH343 : TXD/RXD de J9 sont
+//     alors déconnectés de l'ESP, l'audio est muet (sans risque). Le réserver au flash ;
+//   - le port série (UART0 sur GPIO43/44) est fermé quand l'audio démarre.
+//     Diagnostics ensuite via http://<ip>:8081/status.
 
 #ifndef FLIGHTDESK_AUDIO
 #define FLIGHTDESK_AUDIO 1
@@ -23,12 +27,12 @@
 
 constexpr int kAudioPinBclk = 19;
 constexpr int kAudioPinLrclk = 20;
-constexpr int kAudioPinDout = 0;
-constexpr int kAudioPinDin = 43;
+constexpr int kAudioPinDout = 43;
+constexpr int kAudioPinDin = 44;
 constexpr uint32_t kAudioSampleRate = 16000;
 constexpr uint32_t kAudioMaxRecordMs = 5000;
 
-// Initialise l'I2S et lance la tâche audio. Ferme Serial (GPIO43).
+// Initialise l'I2S et lance la tâche audio. Ferme Serial (GPIO43/44).
 bool audioBegin();
 
 // Demandes asynchrones, exécutées par la tâche audio. Retournent false si occupé.

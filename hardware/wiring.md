@@ -1,34 +1,49 @@
-# Câblage audio Waveshare 2.8C (validé sur la carte, firmware non testé)
+# Câblage audio Waveshare 2.8C (câblage v2, firmware non testé)
 
-Tout passe par le connecteur 12 broches. Ordre sérigraphié, de gauche à droite :
+Tout passe par le connecteur 12 broches J9. Ordre sérigraphié, de gauche à droite :
 `GP0 GND RXD TXD SDA SCL 3V3 GND D+ D- 5V GND`.
 
-| Signal | GPIO | Broche | INMP441 | MAX98357A |
+| Signal | GPIO | Broche J9 | INMP441 | MAX98357A |
 |---|---:|---|---|---|
 | BCLK | 19 | D- | SCK | BCLK |
 | LRCLK | 20 | D+ | WS | LRC |
-| Sortie haut-parleur | 0 | GP0 | – | DIN |
-| Entrée micro | 43 | TXD | SD | – |
+| Vers l'ampli | 43 | TXD | – | DIN |
+| Depuis le micro | 44 | RXD | SD | – |
 | 3,3 V | – | 3V3 | VDD | – |
-| 5 V | – | 5V | – | Vin (tests USB ; batterie : prendre le + batterie) |
+| 5 V | – | 5V | – | Vin |
 | Masse | – | GND | GND, L/R | GND |
 
+GP0, SDA et SCL : non utilisés (isoler chaque fil séparément).
 GAIN et SD de l'ampli restent libres. Haut-parleur uniquement entre + et - du bornier.
 
-Conséquences :
+## Pourquoi pas GPIO0 (câblage v1 abandonné)
 
-- l'USB natif (D+/D-) n'est plus disponible ; le Type-C passe par le CH343 et le flash reste possible ;
-- GPIO43 (TXD) est l'entrée du micro : le port série se ferme quand l'audio démarre
-  (15 s après le démarrage, pour garder une fenêtre OTA). Diagnostics ensuite via `http://<ip>:8081/status` ;
-- GPIO0 est une broche de boot : l'entrée DIN de l'ampli ne la tire pas, le démarrage reste normal.
-  Ne pas appuyer sur BOOT pendant une lecture ;
-- RXD (GPIO44), SDA et SCL ne sont pas utilisés par l'audio.
+C23 (1 µF) est relié à IO0 pour le circuit de programmation automatique. Temps de montée
+mesuré : ~22 µs, pour un bit I2S de 0,98 µs à 16 kHz × 64. Résultat : grésillement.
+
+## Alimentation : règles importantes
+
+La carte a deux ports USB-C :
+
+- **USB** : relié à GPIO19/20, donc à BCLK/LRCLK. Alimenter uniquement avec un câble
+  **charge seule** (sans fils de données). Jamais avec un câble data branché à un PC ou à
+  un chargeur (certains chargeurs relient D+ et D-, ce qui court-circuiterait BCLK et LRCLK).
+- **UART** : passe par le CH343P. Quand il est branché, l'aiguillage U10 (FSUSB42) relie
+  l'UART0 de l'ESP au CH343 et déconnecte TXD/RXD de J9 : l'audio est muet, sans risque.
+  À réserver au flash par câble (hypothèse : SEL dérivé de ce port, non vérifié sur le schéma).
+- Batterie seule : OK.
+
+## Démarrage
+
+L'audio reste désactivé tant que le câblage v2 n'est pas confirmé sur
+`http://<ip>:8081/audio` (bouton jaune). Avec l'ancien câblage (micro sur TXD), l'ESP et
+le micro piloteraient GPIO43 en même temps. Après confirmation, l'écran redémarre et l'audio
+démarre 15 s après le boot (fenêtre OTA en cas de plantage). Le port série se ferme alors.
 
 ## Test
 
-Ouvrir `http://<ip-de-l-ecran>:8081/audio` sur le téléphone : bip, carillon, écho 3 s
-(enregistre après le bip puis rejoue), mesure du micro et volume (enregistré en NVS).
-Un carillon est joué au démarrage si l'ampli répond.
+Page `/audio` : bip, carillon, écho 3 s (gain auto limité à x4), mesure du micro, volume
+(25 % par défaut, enregistré en NVS). `/status` contient `git` (commit flashé) et `audio`.
 
 ## Notes historiques
 

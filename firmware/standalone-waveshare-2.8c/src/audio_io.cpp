@@ -23,7 +23,7 @@ volatile Job pendingJob = Job::None;
 volatile uint16_t pendingFreq = 880;
 volatile uint32_t pendingMs = 0;
 volatile State state = State::Off;
-volatile uint8_t volumePercent = 60;
+volatile uint8_t volumePercent = 25;
 
 bool ready = false;
 TaskHandle_t taskHandle = nullptr;
@@ -188,7 +188,8 @@ void runEcho(uint32_t ms) {
     recordBuffer[i] = static_cast<int16_t>(v);
     if (abs(v) > peak) peak = abs(v);
   }
-  lastEchoGain = constrain(23000.0f / peak, 1.0f, 16.0f);
+  // Gain limité à x4, et aucun gain sous -45 dBFS (évite d'amplifier le bruit de fond).
+  lastEchoGain = toDbfs(static_cast<float>(peak)) < -45.0f ? 1.0f : constrain(23000.0f / peak, 1.0f, 4.0f);
 
   state = State::Playing;
   writeSilence(150);
@@ -271,8 +272,8 @@ bool audioBegin() {
     return false;
   }
 
-  // GPIO43 = TX de l'UART0 : on libère la ligne pour la sortie du micro.
-  Serial.println("[AUDIO] Demarrage I2S, le port serie se ferme (GPIO43 = micro).");
+  // GPIO43/44 = UART0 : on libère les lignes pour l'ampli et le micro.
+  Serial.println("[AUDIO] Demarrage I2S, le port serie se ferme (GPIO43 ampli, GPIO44 micro).");
   Serial.flush();
   Serial.end();
 
@@ -359,5 +360,5 @@ void audioFillStatus(JsonObject out) {
   out["last_job_ms"] = lastJobMs;
   out["i2s_errors"] = i2sErrors;
   out["error"] = lastError;
-  out["pins"] = "BCLK=19 LRCLK=20 DOUT=0 DIN=43";
+  out["pins"] = "BCLK=19 LRCLK=20 DOUT=43 DIN=44";
 }
