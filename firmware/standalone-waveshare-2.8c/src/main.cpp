@@ -3330,18 +3330,31 @@ void fetchSpeech() {
   HTTPClient http;
   http.setConnectTimeout(5000);
   http.setTimeout(25000);
+  // Request a connection-close response without chunked transfer framing.
+  http.useHTTP10(true);
+  http.setReuse(false);
   if (!http.begin(client, "https://generativelanguage.googleapis.com/v1beta/interactions")) return;
   http.addHeader("Content-Type", "application/json");
+  http.addHeader("Accept-Encoding", "identity");
   http.addHeader("x-goog-api-key", storedGeminiKey);
   if (speechId != voiceGeneration) { http.end(); return; }
   voiceError = "HTTP";
   voiceHttp = http.POST(body);
   TrafficPayloadStream payload(reinterpret_cast<char*>(response_data.get()), capacity);
+  const int expected = http.getSize();
   const int received = voiceHttp == HTTP_CODE_OK ? http.writeToStream(&payload) : -1;
   http.end();
   voiceReadCode = received;
   voiceReceived = payload.length();
-  if (received <= 0 || size_t(received) != payload.length()) {
+  // Some servers deliver the complete JSON but the legacy HTTPClient
+  // times out while consuming the final chunk terminator. Validate the
+  // actual body and let the JSON parser reject truncated responses.
+  size_t end = payload.length();
+  while (end && isspace(response_data.get()[end - 1])) --end;
+  const bool complete = voiceHttp == HTTP_CODE_OK && end &&
+      response_data.get()[end - 1] == '}' &&
+      (expected < 0 || payload.length() == static_cast<size_t>(expected));
+  if (!complete) {
     voiceError = "response incomplete";
     return;
   }
