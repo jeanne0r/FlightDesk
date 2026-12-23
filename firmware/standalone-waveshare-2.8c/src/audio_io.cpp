@@ -1,0 +1,363 @@
+#include "audio_io.h"
+
+#include <math.h>
+
+#include "driver/gpio.h"
+#include "soc/soc.h"
+#include "driver/i2s.h"
+#include "esp_heap_caps.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "soc/usb_serial_jtag_reg.h"
+
+namespace {
+
+constexpr i2s_port_t kPort = I2S_NUM_0;
+constexpr size_t kBlockFrames = 256;                     // trames stéréo par bloc
+constexpr size_t kRecordCapacity = kAudioSampleRate * kAudioMaxRecordMs / 1000;
+
+enum class Job : uint8_t { None, Tone, Chime, Echo, Level };
+enum class State : uint8_t { Off, Idle, Playing, Recording, Measuring, Error };
+
+volatile Job pendingJob = Job::None;
+volatile uint16_t pendingFreq = 880;
+volatile uint32_t pendingMs = 0;
+volatile State state = State::Off;
+volatile uint8_t volumePercent = 60;
+
+bool ready = false;
+TaskHandle_t taskHandle = nullptr;
+int32_t* ioBlock = nullptr;        // kBlockFrames * 2 canaux, 32 bits
+int16_t* recordBuffer = nullptr;   // mono 16 bits, PSRAM
+size_t recordedSamples = 0;
+
+// Le micro (L/R à la masse) sort sur le canal gauche ; on le détecte quand même,
+// car l'ordre des canaux du pilote I2S n'est pas garanti sur toutes les versions.
+int micChannel = -1;  // -1 = pas encore détecté, 0 = gauche, 1 = droite
+
+// Mesures exposées dans /status.
+float lastPeakDbfs = -120.0f;
+float lastRmsDbfs = -120.0f;
+float lastEchoGain = 1.0f;
+uint32_t lastJobMs = 0;
+uint32_t i2sErrors = 0;
+const char* lastError = "";
+
+float toDbfs(float value) {
+  if (value <= 0.0f) return -120.0f;
+  const float db = 20.0f * log10f(value / 32768.0f);
+  return db < -120.0f ? -120.0f : db;
+}
+
+// Libère GPIO19/20 du contrôleur USB Serial/JTAG intégré (pull-up D+ actif au boot).
+void releaseUsbPads() {
+  CLEAR_PERI_REG_MASK(USB_SERIAL_JTAG_CONF0_REG, USB_SERIAL_JTAG_USB_PAD_ENABLE);
+  SET_PERI_REG_MASK(USB_SERIAL_JTAG_CONF0_REG, USB_SERIAL_JTAG_PAD_PULL_OVERRIDE);
+  CLEAR_PERI_REG_MASK(USB_SERIAL_JTAG_CONF0_REG,
+                      USB_SERIAL_JTAG_DP_PULLUP | USB_SERIAL_JTAG_DP_PULLDOWN |
+                          USB_SERIAL_JTAG_DM_PULLUP | USB_SERIAL_JTAG_DM_PULLDOWN);
+}
+
+// Écrit un bloc de trames mono (même échantillon sur les deux canaux).
+bool writeMono(const int16_t* samples, size_t count, float gain) {
+  const float volume = (volumePercent / 100.0f) * gain;
+  size_t offset = 0;
+  while (offset < count) {
+    const size_t frames = min(kBlockFrames, count - offset);
+    for (size_t i = 0; i < frames; ++i) {
+      float v = samples[offset + i] * volume;
+      if (v > 32767.0f) v = 32767.0f;
+      if (v < -32768.0f) v = -32768.0f;
+      const int32_t s = static_cast<int32_t>(v) << 16;
+      ioBlock[2 * i] = s;
+      ioBlock[2 * i + 1] = s;
+    }
+    size_t written = 0;
+    if (i2s_write(kPort, ioBlock, frames * 2 * sizeof(int32_t), &written, pdMS_TO_TICKS(500)) != ESP_OK) {
+      ++i2sErrors;
+      lastError = "i2s_write";
+      return false;
+    }
+    offset += frames;
+  }
+  return true;
+}
+
+void writeSilence(uint32_t ms) {
+  memset(ioBlock, 0, kBlockFrames * 2 * sizeof(int32_t));
+  uint32_t frames = kAudioSampleRate * ms / 1000;
+  while (frames) {
+    const size_t n = min<size_t>(kBlockFrames, frames);
+    size_t written = 0;
+    i2s_write(kPort, ioBlock, n * 2 * sizeof(int32_t), &written, pdMS_TO_TICKS(500));
+    frames -= n;
+  }
+}
+
+void playTone(uint16_t frequency, uint32_t ms) {
+  static int16_t block[kBlockFrames];
+  const uint32_t total = kAudioSampleRate * ms / 1000;
+  const uint32_t fade = kAudioSampleRate / 100;  // 10 ms, évite les clics
+  const float step = 2.0f * PI * frequency / kAudioSampleRate;
+  float phase = 0.0f;
+  uint32_t done = 0;
+  while (done < total) {
+    const size_t n = min<size_t>(kBlockFrames, total - done);
+    for (size_t i = 0; i < n; ++i) {
+      const uint32_t k = done + i;
+      float env = 1.0f;
+      if (k < fade) env = static_cast<float>(k) / fade;
+      else if (total - k < fade) env = static_cast<float>(total - k) / fade;
+      block[i] = static_cast<int16_t>(sinf(phase) * 12000.0f * env);
+      phase += step;
+      if (phase > 2.0f * PI) phase -= 2.0f * PI;
+    }
+    if (!writeMono(block, n, 1.0f)) return;
+    done += n;
+  }
+}
+
+// Lit `count` échantillons micro. Si `dest` est nul, ne fait que mesurer.
+// Retourne le nombre d'échantillons lus et met à jour crête/RMS.
+size_t readMic(int16_t* dest, size_t count) {
+  i2s_zero_dma_buffer(kPort);
+  // Jette ~30 ms : le micro sort d'un mode veille quand l'horloge démarre.
+  size_t discard = kAudioSampleRate * 30 / 1000;
+  while (discard) {
+    const size_t n = min(kBlockFrames, discard);
+    size_t got = 0;
+    i2s_read(kPort, ioBlock, n * 2 * sizeof(int32_t), &got, pdMS_TO_TICKS(500));
+    discard -= n;
+  }
+
+  double sumSq = 0.0;
+  int32_t peak = 0;
+  size_t total = 0;
+  while (total < count) {
+    const size_t want = min(kBlockFrames, count - total);
+    size_t got = 0;
+    if (i2s_read(kPort, ioBlock, want * 2 * sizeof(int32_t), &got, pdMS_TO_TICKS(500)) != ESP_OK ||
+        got == 0) {
+      ++i2sErrors;
+      lastError = "i2s_read";
+      break;
+    }
+    const size_t frames = got / (2 * sizeof(int32_t));
+    if (micChannel < 0) {
+      int64_t energy[2] = {0, 0};
+      for (size_t i = 0; i < frames; ++i) {
+        energy[0] += llabs(static_cast<int64_t>(ioBlock[2 * i] >> 16));
+        energy[1] += llabs(static_cast<int64_t>(ioBlock[2 * i + 1] >> 16));
+      }
+      if (energy[0] || energy[1]) micChannel = energy[1] > energy[0] ? 1 : 0;
+    }
+    const int ch = micChannel < 0 ? 0 : micChannel;
+    for (size_t i = 0; i < frames && total < count; ++i, ++total) {
+      // INMP441 : 24 bits alignés à gauche dans 32 bits.
+      const int32_t s = ioBlock[2 * i + ch] >> 16;
+      const int16_t v = static_cast<int16_t>(constrain(s, -32768, 32767));
+      if (dest) dest[total] = v;
+      const int32_t a = abs(static_cast<int32_t>(v));
+      if (a > peak) peak = a;
+      sumSq += static_cast<double>(v) * v;
+    }
+  }
+  lastPeakDbfs = toDbfs(static_cast<float>(peak));
+  lastRmsDbfs = total ? toDbfs(static_cast<float>(sqrt(sumSq / total))) : -120.0f;
+  return total;
+}
+
+void runEcho(uint32_t ms) {
+  if (!recordBuffer) {
+    lastError = "no record buffer";
+    return;
+  }
+  playTone(1320, 90);  // bip : « parle maintenant »
+  writeSilence(60);
+  state = State::Recording;
+  const size_t want = min<size_t>(kRecordCapacity, kAudioSampleRate * ms / 1000);
+  recordedSamples = readMic(recordBuffer, want);
+
+  // Retire la composante continue puis normalise vers ~-3 dBFS (gain max x16).
+  int64_t sum = 0;
+  for (size_t i = 0; i < recordedSamples; ++i) sum += recordBuffer[i];
+  const int16_t dc = recordedSamples ? static_cast<int16_t>(sum / static_cast<int64_t>(recordedSamples)) : 0;
+  int32_t peak = 1;
+  for (size_t i = 0; i < recordedSamples; ++i) {
+    const int32_t v = constrain(recordBuffer[i] - dc, -32768, 32767);
+    recordBuffer[i] = static_cast<int16_t>(v);
+    if (abs(v) > peak) peak = abs(v);
+  }
+  lastEchoGain = constrain(23000.0f / peak, 1.0f, 16.0f);
+
+  state = State::Playing;
+  writeSilence(150);
+  writeMono(recordBuffer, recordedSamples, lastEchoGain);
+  writeSilence(80);
+}
+
+void audioTask(void*) {
+  for (;;) {
+    const Job job = pendingJob;
+    if (job == Job::None) {
+      vTaskDelay(pdMS_TO_TICKS(20));
+      continue;
+    }
+    const uint32_t started = millis();
+    lastError = "";
+    switch (job) {
+      case Job::Tone:
+        state = State::Playing;
+        playTone(pendingFreq, pendingMs);
+        writeSilence(40);
+        break;
+      case Job::Chime:
+        state = State::Playing;
+        playTone(988, 110);
+        playTone(1319, 160);
+        writeSilence(40);
+        break;
+      case Job::Echo:
+        runEcho(pendingMs);
+        break;
+      case Job::Level:
+        state = State::Measuring;
+        readMic(nullptr, kAudioSampleRate * pendingMs / 1000);
+        break;
+      default:
+        break;
+    }
+    lastJobMs = millis() - started;
+    state = State::Idle;
+    pendingJob = Job::None;
+  }
+}
+
+bool request(Job job, uint16_t freq, uint32_t ms) {
+  if (!ready || pendingJob != Job::None) return false;
+  pendingFreq = freq;
+  pendingMs = ms;
+  pendingJob = job;
+  return true;
+}
+
+const char* stateName() {
+  switch (state) {
+    case State::Off: return "off";
+    case State::Idle: return "idle";
+    case State::Playing: return "playing";
+    case State::Recording: return "recording";
+    case State::Measuring: return "measuring";
+    case State::Error: return "error";
+  }
+  return "?";
+}
+
+}  // namespace
+
+bool audioBegin() {
+#if !FLIGHTDESK_AUDIO
+  return false;
+#else
+  if (ready) return true;
+
+  ioBlock = static_cast<int32_t*>(
+      heap_caps_malloc(kBlockFrames * 2 * sizeof(int32_t), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+  recordBuffer = static_cast<int16_t*>(
+      heap_caps_malloc(kRecordCapacity * sizeof(int16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+  if (!ioBlock) {
+    state = State::Error;
+    lastError = "alloc";
+    return false;
+  }
+
+  // GPIO43 = TX de l'UART0 : on libère la ligne pour la sortie du micro.
+  Serial.println("[AUDIO] Demarrage I2S, le port serie se ferme (GPIO43 = micro).");
+  Serial.flush();
+  Serial.end();
+
+  releaseUsbPads();
+  gpio_reset_pin(static_cast<gpio_num_t>(kAudioPinBclk));
+  gpio_reset_pin(static_cast<gpio_num_t>(kAudioPinLrclk));
+  gpio_reset_pin(static_cast<gpio_num_t>(kAudioPinDout));
+  gpio_reset_pin(static_cast<gpio_num_t>(kAudioPinDin));
+
+  i2s_config_t cfg = {};
+  cfg.mode = static_cast<i2s_mode_t>(I2S_MODE_MASTER | I2S_MODE_TX | I2S_MODE_RX);
+  cfg.sample_rate = kAudioSampleRate;
+  cfg.bits_per_sample = I2S_BITS_PER_SAMPLE_32BIT;
+  cfg.channel_format = I2S_CHANNEL_FMT_RIGHT_LEFT;
+  cfg.communication_format = I2S_COMM_FORMAT_STAND_I2S;
+  cfg.intr_alloc_flags = ESP_INTR_FLAG_LEVEL1;
+  cfg.dma_buf_count = 6;
+  cfg.dma_buf_len = kBlockFrames;
+  cfg.use_apll = false;
+  cfg.tx_desc_auto_clear = true;  // silence si plus rien à jouer
+  cfg.fixed_mclk = 0;
+
+  if (i2s_driver_install(kPort, &cfg, 0, nullptr) != ESP_OK) {
+    state = State::Error;
+    lastError = "i2s_driver_install";
+    return false;
+  }
+
+  i2s_pin_config_t pins = {};
+  pins.mck_io_num = I2S_PIN_NO_CHANGE;
+  pins.bck_io_num = kAudioPinBclk;
+  pins.ws_io_num = kAudioPinLrclk;
+  pins.data_out_num = kAudioPinDout;
+  pins.data_in_num = kAudioPinDin;
+  if (i2s_set_pin(kPort, &pins) != ESP_OK) {
+    i2s_driver_uninstall(kPort);
+    state = State::Error;
+    lastError = "i2s_set_pin";
+    return false;
+  }
+  i2s_zero_dma_buffer(kPort);
+
+  if (xTaskCreatePinnedToCore(audioTask, "audio", 4096, nullptr, 3, &taskHandle, 0) != pdPASS) {
+    state = State::Error;
+    lastError = "task";
+    return false;
+  }
+  ready = true;
+  state = State::Idle;
+  audioRequestChime();  // petit carillon au démarrage : preuve que l'ampli répond
+  return true;
+#endif
+}
+
+bool audioRequestTone(uint16_t frequencyHz, uint16_t durationMs) {
+  return request(Job::Tone, constrain(frequencyHz, 100, 6000), constrain(durationMs, 20, 3000));
+}
+
+bool audioRequestChime() { return request(Job::Chime, 0, 0); }
+
+bool audioRequestEcho(uint32_t recordMs) {
+  return request(Job::Echo, 0, constrain(recordMs, 500UL, kAudioMaxRecordMs));
+}
+
+bool audioRequestLevel(uint32_t durationMs) {
+  return request(Job::Level, 0, constrain(durationMs, 50UL, 2000UL));
+}
+
+void audioSetVolume(uint8_t percent) { volumePercent = percent > 100 ? 100 : percent; }
+uint8_t audioVolume() { return volumePercent; }
+bool audioReady() { return ready; }
+bool audioBusy() { return pendingJob != Job::None; }
+
+void audioFillStatus(JsonObject out) {
+  out["enabled"] = static_cast<bool>(FLIGHTDESK_AUDIO);
+  out["ready"] = ready;
+  out["state"] = stateName();
+  out["volume"] = volumePercent;
+  out["mic_channel"] = micChannel < 0 ? "?" : (micChannel == 0 ? "left" : "right");
+  out["peak_dbfs"] = roundf(lastPeakDbfs * 10.0f) / 10.0f;
+  out["rms_dbfs"] = roundf(lastRmsDbfs * 10.0f) / 10.0f;
+  out["echo_gain"] = roundf(lastEchoGain * 10.0f) / 10.0f;
+  out["recorded_ms"] = static_cast<uint32_t>(recordedSamples * 1000 / kAudioSampleRate);
+  out["last_job_ms"] = lastJobMs;
+  out["i2s_errors"] = i2sErrors;
+  out["error"] = lastError;
+  out["pins"] = "BCLK=19 LRCLK=20 DOUT=0 DIN=43";
+}

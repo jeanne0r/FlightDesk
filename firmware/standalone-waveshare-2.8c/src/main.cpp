@@ -21,6 +21,7 @@
 #include "secrets.example.h"
 #endif
 #include "embedded_map.h"
+#include "audio_io.h"
 #include "google_roots.h"
 #include "photo_decode.h"
 #include "ui_font.h"
@@ -3137,9 +3138,83 @@ void handleStatus() {
                                            !strcmp(p.photo, "PHOTO OK");
     doc["selected"]["enriched"] = p.enriched;
   }
+  audioFillStatus(doc["audio"].to<JsonObject>());
   String body;
   serializeJson(doc, body);
   statusServer.send(200, "application/json", body);
+}
+
+// ---- Audio : page de test et commandes (port 8081) ----
+void sendAudioResult(bool accepted) {
+  JsonDocument doc;
+  doc["accepted"] = accepted;
+  audioFillStatus(doc["audio"].to<JsonObject>());
+  String body;
+  serializeJson(doc, body);
+  statusServer.send(accepted ? 200 : 409, "application/json", body);
+}
+
+void handleAudioPage() {
+  String html;
+  html += F("<!doctype html><html lang='fr'><meta charset='utf-8'>"
+            "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+            "<title>FlightDesk audio</title><style>"
+            "body{font-family:sans-serif;background:#031009;color:#d8ffe0;padding:18px;max-width:480px;margin:auto}"
+            "button{width:100%;margin:6px 0;padding:14px;border:0;border-radius:12px;background:#58f07b;"
+            "color:#031009;font-size:18px;font-weight:800}input{width:100%}"
+            "pre{background:#07130d;padding:10px;border-radius:10px;white-space:pre-wrap;font-size:13px}"
+            "</style><h2>FlightDesk audio</h2>"
+            "<button onclick=\"go('tone?f=880&ms=500')\">Bip 880 Hz</button>"
+            "<button onclick=\"go('chime')\">Carillon</button>"
+            "<button onclick=\"go('echo?ms=3000')\">Echo 3 s (parle apres le bip)</button>"
+            "<button onclick=\"go('level?ms=500')\">Mesurer le micro</button>"
+            "<p>Volume <span id=v></span>%<br>"
+            "<input type=range min=0 max=100 id=r onchange=\"go('volume?v='+this.value)\"></p>"
+            "<pre id=o>...</pre><script>"
+            "function show(j){document.getElementById('o').textContent=JSON.stringify(j.audio||j,null,1);"
+            "var a=j.audio||j;document.getElementById('v').textContent=a.volume;document.getElementById('r').value=a.volume}"
+            "function go(c){fetch('/audio/'+c).then(r=>r.json()).then(show)}"
+            "setInterval(()=>fetch('/status').then(r=>r.json()).then(show),1000)"
+            "</script></html>");
+  statusServer.send(200, "text/html; charset=utf-8", html);
+}
+
+void handleAudioTone() {
+  const int f = statusServer.hasArg("f") ? statusServer.arg("f").toInt() : 880;
+  const int ms = statusServer.hasArg("ms") ? statusServer.arg("ms").toInt() : 500;
+  sendAudioResult(audioRequestTone(f, ms));
+}
+
+void handleAudioChime() { sendAudioResult(audioRequestChime()); }
+
+void handleAudioEcho() {
+  const int ms = statusServer.hasArg("ms") ? statusServer.arg("ms").toInt() : 3000;
+  sendAudioResult(audioRequestEcho(ms));
+}
+
+void handleAudioLevel() {
+  const int ms = statusServer.hasArg("ms") ? statusServer.arg("ms").toInt() : 500;
+  sendAudioResult(audioRequestLevel(ms));
+}
+
+void handleAudioVolume() {
+  if (statusServer.hasArg("v")) {
+    audioSetVolume(static_cast<uint8_t>(constrain(statusServer.arg("v").toInt(), 0, 100)));
+    Preferences audioPrefs;
+    if (audioPrefs.begin("audio", false)) {
+      audioPrefs.putUChar("volume", audioVolume());
+      audioPrefs.end();
+    }
+  }
+  sendAudioResult(true);
+}
+
+void loadAudioSettings() {
+  Preferences audioPrefs;
+  if (audioPrefs.begin("audio", true)) {
+    audioSetVolume(audioPrefs.getUChar("volume", 60));
+    audioPrefs.end();
+  }
 }
 
 void handleSetupSave() {
@@ -3793,6 +3868,12 @@ void setup() {
   loadLocationSettings();
   connectWifi();
   statusServer.on("/status", HTTP_GET, handleStatus);
+  statusServer.on("/audio", HTTP_GET, handleAudioPage);
+  statusServer.on("/audio/tone", HTTP_GET, handleAudioTone);
+  statusServer.on("/audio/chime", HTTP_GET, handleAudioChime);
+  statusServer.on("/audio/echo", HTTP_GET, handleAudioEcho);
+  statusServer.on("/audio/level", HTTP_GET, handleAudioLevel);
+  statusServer.on("/audio/volume", HTTP_GET, handleAudioVolume);
   statusServer.begin();
   initOta();
   startTrafficTask();
@@ -3802,6 +3883,9 @@ void setup() {
   requestGeminiTest();
   bootMs = millis();
   printStatus();
+  // En dernier : ferme le port série (GPIO43 devient l'entrée du micro).
+  loadAudioSettings();
+  audioBegin();
 }
 
 void loop() {
