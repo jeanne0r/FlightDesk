@@ -1,6 +1,8 @@
 #include "audio_io.h"
 
 #include <math.h>
+#include <atomic>
+#include <base64.h>
 
 #include "driver/gpio.h"
 #include "soc/soc.h"
@@ -16,10 +18,15 @@ constexpr i2s_port_t kPort = I2S_NUM_0;
 constexpr size_t kBlockFrames = 256;                     // trames stéréo par bloc
 constexpr size_t kRecordCapacity = kAudioSampleRate * kAudioMaxRecordMs / 1000;
 
-enum class Job : uint8_t { None, Tone, Chime, Echo, Level };
+enum class Job : uint8_t { None, Tone, Chime, Echo, Level, Question, Speech };
 enum class State : uint8_t { Off, Idle, Playing, Recording, Measuring, Error };
 
-volatile Job pendingJob = Job::None;
+std::atomic<Job> pendingJob{Job::None};
+std::atomic<bool> cancelVoice{false};
+std::atomic<bool> questionReady{false};
+String questionData;
+int16_t* speechPcm = nullptr;
+size_t speechCount = 0;
 volatile uint16_t pendingFreq = 880;
 volatile uint32_t pendingMs = 0;
 volatile State state = State::Off;
@@ -63,17 +70,19 @@ bool writeMono(const int16_t* samples, size_t count, float gain) {
   const float volume = (volumePercent / 100.0f) * gain;
   size_t offset = 0;
   while (offset < count) {
+    if (pendingJob == Job::Speech && cancelVoice.load()) return false;
     const size_t frames = min(kBlockFrames, count - offset);
     for (size_t i = 0; i < frames; ++i) {
       float v = samples[offset + i] * volume;
       if (v > 32767.0f) v = 32767.0f;
       if (v < -32768.0f) v = -32768.0f;
-      const int32_t s = static_cast<int32_t>(v) << 16;
+      const int32_t s = static_cast<int32_t>(v) * 65536;
       ioBlock[2 * i] = s;
       ioBlock[2 * i + 1] = s;
     }
     size_t written = 0;
-    if (i2s_write(kPort, ioBlock, frames * 2 * sizeof(int32_t), &written, pdMS_TO_TICKS(500)) != ESP_OK) {
+    if (i2s_write(kPort, ioBlock, frames * 2 * sizeof(int32_t), &written, pdMS_TO_TICKS(500)) != ESP_OK ||
+        written != frames * 2 * sizeof(int32_t)) {
       ++i2sErrors;
       lastError = "i2s_write";
       return false;
@@ -134,6 +143,7 @@ size_t readMic(int16_t* dest, size_t count) {
   int32_t peak = 0;
   size_t total = 0;
   while (total < count) {
+    if (pendingJob == Job::Question && cancelVoice.load()) return 0;
     const size_t want = min(kBlockFrames, count - total);
     size_t got = 0;
     if (i2s_read(kPort, ioBlock, want * 2 * sizeof(int32_t), &got, pdMS_TO_TICKS(500)) != ESP_OK ||
@@ -220,6 +230,31 @@ void audioTask(void*) {
         break;
       case Job::Echo:
         runEcho(pendingMs);
+        break;
+      case Job::Question: {
+        state = State::Recording;
+        const size_t count = readMic(recordBuffer, kAudioSampleRate * 3);
+        questionData = "";
+        if (count && !cancelVoice.load() && lastRmsDbfs > -65.0f) {
+          int64_t sum = 0;
+          for (size_t i = 0; i < count; ++i) sum += recordBuffer[i];
+          const int dc = sum / static_cast<int64_t>(count);
+          int peak = 1;
+          for (size_t i = 0; i < count; ++i) peak = max(peak, abs(recordBuffer[i] - dc));
+          const float gain = min(12.0f, 24000.0f / peak);
+          for (size_t i = 0; i < count; ++i) recordBuffer[i] = (recordBuffer[i] - dc) * gain;
+          questionData = base64::encode(reinterpret_cast<uint8_t*>(recordBuffer), count * 2);
+        }
+        memset(recordBuffer, 0, kAudioSampleRate * 3 * sizeof(int16_t));
+        questionReady.store(true);
+        break;
+      }
+      case Job::Speech:
+        state = State::Playing;
+        writeMono(speechPcm, speechCount, 1.0f);
+        writeSilence(100);
+        free(speechPcm);
+        speechPcm = nullptr;
         break;
       case Job::Level:
         state = State::Measuring;
@@ -361,4 +396,29 @@ void audioFillStatus(JsonObject out) {
   out["i2s_errors"] = i2sErrors;
   out["error"] = lastError;
   out["pins"] = "BCLK=19 LRCLK=20 DOUT=43 DIN=44";
+}
+
+bool audioCaptureQuestion() {
+  if (!ready || !recordBuffer || audioBusy() || questionReady.load()) return false;
+  cancelVoice = false;
+  return request(Job::Question, 0, 0);
+}
+
+bool audioTakeQuestion(String& encoded) {
+  if (!questionReady.load()) return false;
+  encoded = std::move(questionData);
+  questionReady = false;
+  return true;
+}
+
+bool audioPlaySpeech(int16_t* mono, size_t count) {
+  if (!ready || !mono || !count || audioBusy()) return false;
+  speechPcm = mono;
+  speechCount = count;
+  cancelVoice = false;
+  return request(Job::Speech, 0, 0);
+}
+
+void audioCancelVoice() {
+  cancelVoice = true;
 }

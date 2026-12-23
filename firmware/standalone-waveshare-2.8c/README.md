@@ -9,8 +9,8 @@ Waveshare 2.8C, SKU 29086, avec 16 Mo de flash et 8 Mo de PSRAM.
 
 Le radar charge la carte OpenStreetMap et les avions en direct. Le trafic est
 actualisé environ toutes les 10 secondes. Après une panne des fournisseurs,
-la carte conserve les dernières positions et le radar attend 30 secondes avant
-le prochain essai. Un fournisseur qui indique une limitation est mis en pause.
+le radar attend 30 secondes avant le prochain essai. Les positions expirent
+après 45 secondes, âge du relevé fourni par la source inclus. Un fournisseur qui indique une limitation est mis en pause.
 Entre deux relevés, les avions hors suivi avancent à l'écran selon leur cap et
 leur vitesse. Les symboles distinguent les hélicoptères et plusieurs tailles
 d'avion.
@@ -23,14 +23,27 @@ d'avion.
 - **RÉGL** permet de saisir un NPA, modifier le rayon et régler la luminosité.
   **PREFS** règle le ton des gags et le périmètre de l'assistant.
 - **DÉTAILS** et **GAG** affichent du texte que l'on peut faire défiler. Les gags
-  viennent de Gemini. Leur historique évite les répétitions et survit au redémarrage.
-- **IA → ÉCRIRE** ouvre le clavier tactile. Gemini garde les six derniers
+  viennent de Gemini avec une réserve locale en cas de panne. Leur historique évite les répétitions et survit au redémarrage.
+- **IA → ÉCRIRE** ouvre le clavier tactile. Gemini garde les huit derniers
   échanges en mémoire pendant la session. Il utilise les nombres vaudois.
 - **MÉTÉO** affiche les conditions locales et les prévisions sur trois jours.
 
-La Waveshare 2.8C dispose d'un [buzzer](https://www.waveshare.com/wiki/ESP32-S3-Touch-LCD-2.8C#Buzzer).
-La conversation est donc présentée à l'écran. Les commandes vocales, la
-lecture parlée, le volume et les effets LED RGB concernent la Xiaozhi Ball.
+La barre du radar se masque après 8 secondes. Le premier toucher la fait
+réapparaître sans sélectionner un avion. **RÉGL → PREFS** permet de la garder
+visible, de régler le volume et de choisir la voix homme ou femme.
+
+Après confirmation manuelle du câblage et démarrage de l’I2S, le micro de
+la fiche avion ou de la fenêtre IA enregistre trois secondes de parole.
+La question audio est envoyée à Gemini avec le contexte du radar et les
+échanges précédents. La fiche cible le vol choisi et la commande IA du
+radar utilise le vol suivi. Le clavier reste accessible sans matériel audio.
+
+Gemini lit les réponses, anecdotes et gags. **ÉCOUTER** relance la lecture
+ou lit les prévisions météo. **STOP** interrompt la lecture. Les indications
+colorées sur l’écran signalent l’écoute, la préparation et la lecture.
+Le firmware ne pilote pas les LED internes propres à la Ball. La synthèse
+vocale conserve les accents et emploie les nombres vaudois. L’audio reçu à
+24 kHz est converti à 16 kHz pour le pilote I2S de la Waveshare.
 
 La carte utilise les données [OpenStreetMap](https://www.openstreetmap.org/copyright),
 distribuées sous licence ODbL. Le trafic provient dans l'ordre d'[adsb.fi](https://adsb.fi/),
