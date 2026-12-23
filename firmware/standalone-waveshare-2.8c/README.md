@@ -77,7 +77,7 @@ GPIO44 (depuis le micro, J9 RXD).
 - Alimenter par le port USB-C **USB** avec un câble charge seule. Le port **UART** coupe l'audio.
 - Au démarrage de l'audio, `/status` → `audio.clock_lines` indique si GPIO19/20 sont libres.
   « BCLK et LRCLK reliees » : un chargeur, un câble de données ou un pont entre fils relie
-  D+ et D-. Le son grésille à tous les volumes, bip compris, même si le micro marche encore.
+  D+ et D-. Le son peut alors grésiller par moments à tous les volumes, bip compris.
 - Diagnostic : `/audio/loopback?f=1000&ms=1000` joue une note en enregistrant le micro, puis
   `/audio/capture` rend le PCM brut (16 bits, 16 kHz). `/audio/drive?clk=0..3&data=0..3`
   règle la force des sorties jusqu'au redémarrage. `/audio/voice` lit une phrase fixe par
