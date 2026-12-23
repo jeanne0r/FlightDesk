@@ -18,7 +18,7 @@ constexpr i2s_port_t kPort = I2S_NUM_0;
 constexpr size_t kBlockFrames = 256;                     // trames stéréo par bloc
 constexpr size_t kRecordCapacity = kAudioSampleRate * kAudioMaxRecordMs / 1000;
 
-enum class Job : uint8_t { None, Tone, Chime, Echo, Level, Question, Speech };
+enum class Job : uint8_t { None, Tone, Chime, Echo, Level, Question, Speech, Loopback };
 enum class State : uint8_t { Off, Idle, Playing, Recording, Measuring, Error };
 
 std::atomic<Job> pendingJob{Job::None};
@@ -27,6 +27,8 @@ std::atomic<bool> questionReady{false};
 char* questionData = nullptr;
 int16_t* speechPcm = nullptr;
 size_t speechCount = 0;
+std::atomic<size_t> loopbackSamples{0};  // capture d'autotest disponible dans recordBuffer
+uint8_t clockDrive = 3, dataDrive = 2;   // 0 = 5 mA ... 3 = 40 mA (valeurs par defaut du S3)
 volatile uint16_t pendingFreq = 880;
 volatile uint32_t pendingMs = 0;
 volatile State state = State::Off;
@@ -63,6 +65,45 @@ void releaseUsbPads() {
   CLEAR_PERI_REG_MASK(USB_SERIAL_JTAG_CONF0_REG,
                       USB_SERIAL_JTAG_DP_PULLUP | USB_SERIAL_JTAG_DP_PULLDOWN |
                           USB_SERIAL_JTAG_DM_PULLUP | USB_SERIAL_JTAG_DM_PULLDOWN);
+}
+
+// GPIO19/20 sont aussi D-/D+ du port USB. Un chargeur ou un cable de donnees peut relier
+// ou polariser ces lignes, ce qui deforme BCLK et LRCLK. Test fait avant de lancer l'I2S,
+// avec une seule sortie active a la fois ; micro et ampli n'y ont que des entrees.
+const char* clockLines = "non teste";
+
+int readWithPull(gpio_num_t pin, gpio_pull_mode_t pull) {
+  gpio_set_pull_mode(pin, pull);
+  delay(2);
+  return gpio_get_level(pin);
+}
+
+bool linesLinked(gpio_num_t driven, gpio_num_t sensed) {
+  gpio_set_direction(sensed, GPIO_MODE_INPUT);
+  gpio_set_direction(driven, GPIO_MODE_OUTPUT);
+  gpio_set_level(driven, 0);
+  const bool followsLow = readWithPull(sensed, GPIO_PULLUP_ONLY) == 0;
+  gpio_set_level(driven, 1);
+  const bool followsHigh = readWithPull(sensed, GPIO_PULLDOWN_ONLY) == 1;
+  gpio_set_direction(driven, GPIO_MODE_INPUT);
+  return followsLow && followsHigh;
+}
+
+void checkClockLines() {
+  const auto bclk = static_cast<gpio_num_t>(kAudioPinBclk);
+  const auto lrclk = static_cast<gpio_num_t>(kAudioPinLrclk);
+  gpio_set_direction(bclk, GPIO_MODE_INPUT);
+  gpio_set_direction(lrclk, GPIO_MODE_INPUT);
+  // Une ligne libre suit sa resistance interne (~45 kohms).
+  const bool bclkFree = readWithPull(bclk, GPIO_PULLUP_ONLY) == 1 && readWithPull(bclk, GPIO_PULLDOWN_ONLY) == 0;
+  const bool lrclkFree = readWithPull(lrclk, GPIO_PULLUP_ONLY) == 1 && readWithPull(lrclk, GPIO_PULLDOWN_ONLY) == 0;
+  if (linesLinked(bclk, lrclk) || linesLinked(lrclk, bclk)) clockLines = "BCLK et LRCLK reliees";
+  else if (!bclkFree && !lrclkFree) clockLines = "BCLK et LRCLK polarisees";
+  else if (!bclkFree) clockLines = "BCLK polarisee";
+  else if (!lrclkFree) clockLines = "LRCLK polarisee";
+  else clockLines = "libres";
+  gpio_set_pull_mode(bclk, GPIO_FLOATING);
+  gpio_set_pull_mode(lrclk, GPIO_FLOATING);
 }
 
 // Écrit un bloc de trames mono (même échantillon sur les deux canaux).
@@ -177,6 +218,53 @@ size_t readMic(int16_t* dest, size_t count) {
   return total;
 }
 
+// Joue une note et enregistre en meme temps : 300 ms de silence, la note, 300 ms de silence.
+// La capture brute se recupere en WAV pour mesurer la purete du son sans oreille humaine.
+void runLoopback(uint16_t frequency, uint32_t ms) {
+  if (!recordBuffer) {
+    lastError = "no record buffer";
+    return;
+  }
+  const size_t lead = kAudioSampleRate * 300 / 1000;
+  const size_t tone = kAudioSampleRate * ms / 1000;
+  const size_t total = min(kRecordCapacity, lead * 2 + tone);
+  static int16_t block[kBlockFrames];
+  size_t got = 0;
+  // Vide les anciens blocs du DMA de reception.
+  while (i2s_read(kPort, ioBlock, kBlockFrames * 2 * sizeof(int32_t), &got, 0) == ESP_OK && got) {}
+  const float step = 2.0f * PI * frequency / kAudioSampleRate;
+  float phase = 0.0f;
+  size_t captured = 0;
+  for (size_t done = 0; done < total; done += kBlockFrames) {
+    for (size_t i = 0; i < kBlockFrames; ++i) {
+      const size_t k = done + i;
+      const bool on = k >= lead && k < lead + tone;
+      block[i] = on ? static_cast<int16_t>(sinf(phase) * 12000.0f) : 0;
+      if (on) phase += step;
+      if (phase > 2.0f * PI) phase -= 2.0f * PI;
+    }
+    if (!writeMono(block, kBlockFrames, 1.0f)) return;
+    if (i2s_read(kPort, ioBlock, kBlockFrames * 2 * sizeof(int32_t), &got, pdMS_TO_TICKS(500)) != ESP_OK) {
+      ++i2sErrors;
+      lastError = "i2s_read";
+      return;
+    }
+    const size_t frames = got / (2 * sizeof(int32_t));
+    // L/R du micro est a la masse : canal gauche.
+    const int ch = micChannel < 0 ? 0 : micChannel;
+    for (size_t i = 0; i < frames && captured < total; ++i) {
+      recordBuffer[captured++] = static_cast<int16_t>(ioBlock[2 * i + ch] >> 16);
+    }
+  }
+  loopbackSamples = captured;
+}
+
+void applyDrive() {
+  gpio_set_drive_capability(static_cast<gpio_num_t>(kAudioPinBclk), static_cast<gpio_drive_cap_t>(clockDrive));
+  gpio_set_drive_capability(static_cast<gpio_num_t>(kAudioPinLrclk), static_cast<gpio_drive_cap_t>(clockDrive));
+  gpio_set_drive_capability(static_cast<gpio_num_t>(kAudioPinDout), static_cast<gpio_drive_cap_t>(dataDrive));
+}
+
 void runEcho(uint32_t ms) {
   if (!recordBuffer) {
     lastError = "no record buffer";
@@ -216,6 +304,7 @@ void audioTask(void*) {
     }
     const uint32_t started = millis();
     lastError = "";
+    loopbackSamples = 0;  // recordBuffer va peut-etre etre reutilise
     switch (job) {
       case Job::Tone:
         state = State::Playing;
@@ -227,6 +316,10 @@ void audioTask(void*) {
         playTone(988, 110);
         playTone(1319, 160);
         writeSilence(40);
+        break;
+      case Job::Loopback:
+        state = State::Measuring;
+        runLoopback(pendingFreq, pendingMs);
         break;
       case Job::Echo:
         runEcho(pendingMs);
@@ -326,6 +419,7 @@ bool audioBegin() {
   gpio_reset_pin(static_cast<gpio_num_t>(kAudioPinLrclk));
   gpio_reset_pin(static_cast<gpio_num_t>(kAudioPinDout));
   gpio_reset_pin(static_cast<gpio_num_t>(kAudioPinDin));
+  checkClockLines();
 
   i2s_config_t cfg = {};
   cfg.mode = static_cast<i2s_mode_t>(I2S_MODE_MASTER | I2S_MODE_TX | I2S_MODE_RX);
@@ -358,6 +452,7 @@ bool audioBegin() {
     lastError = "i2s_set_pin";
     return false;
   }
+  applyDrive();
   i2s_zero_dma_buffer(kPort);
 
   if (xTaskCreatePinnedToCore(audioTask, "audio", 4096, nullptr, 3, &taskHandle, 0) != pdPASS) {
@@ -386,6 +481,21 @@ bool audioRequestLevel(uint32_t durationMs) {
   return request(Job::Level, 0, constrain(durationMs, 50UL, 2000UL));
 }
 
+bool audioRequestLoopback(uint16_t frequencyHz, uint32_t durationMs) {
+  return request(Job::Loopback, constrain(frequencyHz, 100, 6000), constrain(durationMs, 200UL, 4000UL));
+}
+
+const int16_t* audioLoopbackCapture(size_t& count) {
+  count = audioBusy() ? 0 : loopbackSamples.load();
+  return count ? recordBuffer : nullptr;
+}
+
+void audioSetDrive(uint8_t clock, uint8_t data) {
+  clockDrive = min<uint8_t>(clock, 3);
+  dataDrive = min<uint8_t>(data, 3);
+  if (ready) applyDrive();
+}
+
 void audioSetVolume(uint8_t percent) { volumePercent = percent > 100 ? 100 : percent; }
 uint8_t audioVolume() { return volumePercent; }
 bool audioReady() { return ready; }
@@ -402,6 +512,9 @@ void audioFillStatus(JsonObject out) {
   out["echo_gain"] = roundf(lastEchoGain * 10.0f) / 10.0f;
   out["recorded_ms"] = static_cast<uint32_t>(recordedSamples * 1000 / kAudioSampleRate);
   out["last_job_ms"] = lastJobMs;
+  out["clock_lines"] = clockLines;
+  out["clock_drive"] = clockDrive;
+  out["data_drive"] = dataDrive;
   out["i2s_errors"] = i2sErrors;
   out["error"] = lastError;
   out["pins"] = "BCLK=19 LRCLK=20 DOUT=43 DIN=44";

@@ -41,6 +41,11 @@ bool audioRequestChime();
 bool audioRequestEcho(uint32_t recordMs);  // enregistre puis rejoue
 bool audioRequestLevel(uint32_t durationMs);
 
+// Autotest : note jouee et captee simultanement, sans envoi hors de l'appareil.
+bool audioRequestLoopback(uint16_t frequencyHz, uint32_t durationMs);
+const int16_t* audioLoopbackCapture(size_t& count);  // nullptr si aucune capture
+void audioSetDrive(uint8_t clock, uint8_t data);     // force des sorties, 0..3
+
 void audioSetVolume(uint8_t percent);  // 0..100
 uint8_t audioVolume();
 bool audioReady();

@@ -28,6 +28,8 @@ La carte a deux ports USB-C :
 - **USB** : relié à GPIO19/20, donc à BCLK/LRCLK. Alimenter uniquement avec un câble
   **charge seule** (sans fils de données). Jamais avec un câble data branché à un PC ou à
   un chargeur (certains chargeurs relient D+ et D-, ce qui court-circuiterait BCLK et LRCLK).
+  Vérifié le 23.12.2026 : BCLK et LRCLK mesurées reliées entre elles, bip et voix grésillants.
+  Contrôle : `/status` → `audio.clock_lines` doit valoir `libres`.
 - **UART** : passe par le CH343P. Quand il est branché, l'aiguillage U10 (FSUSB42) relie
   l'UART0 de l'ESP au CH343 et déconnecte TXD/RXD de J9 : l'audio est muet, sans risque.
   À réserver au flash par câble (hypothèse : SEL dérivé de ce port, non vérifié sur le schéma).

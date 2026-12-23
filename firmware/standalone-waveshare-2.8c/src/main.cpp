@@ -3998,7 +3998,7 @@ void handleAudioPage() {
             "color:#031009;font-size:18px;font-weight:800}input{width:100%}"
             "pre{background:#07130d;padding:10px;border-radius:10px;white-space:pre-wrap;font-size:13px}"
             "</style><h2>FlightDesk audio</h2>"
-            "<p id=w></p>"
+            "<p id=w></p><p id=l style='color:#f0c858'></p>"
             "<button id=c style='background:#f0c858' onclick=\"if(confirm('Ampli DIN sur TXD (gris), micro SD sur RXD (marron), rien sur GP0 ?'))"
             "fetch('/audio/confirm?v=2').then(()=>alert('Confirme, redemarrage'))\">Confirmer le cablage TXD/RXD</button>"
             "<button onclick=\"go('tone?f=880&ms=500')\">Bip 880 Hz</button>"
@@ -4009,7 +4009,9 @@ void handleAudioPage() {
             "<input type=range min=0 max=100 id=r onchange=\"go('volume?v='+this.value)\"></p>"
             "<pre id=o>...</pre><script>"
             "function show(j){document.getElementById('o').textContent=JSON.stringify(j.audio||j,null,1);"
-            "var a=j.audio||j;document.getElementById('v').textContent=a.volume;document.getElementById('r').value=a.volume;"
+            "var a=j.audio||j;var k=a.clock_lines;document.getElementById('l').textContent="
+            "(k&&k!='libres'&&k!='non teste')?'Son deforme probable : '+k+'. Verifier le cable USB (charge seule) et les fils D+/D-.':'';"
+            "document.getElementById('v').textContent=a.volume;document.getElementById('r').value=a.volume;"
             "if(a.wiring_confirmed!==undefined){document.getElementById('w').textContent=a.wiring_confirmed?'Cablage confirme':'Audio desactive : cablage a confirmer';"
             "document.getElementById('c').style.display=a.wiring_confirmed?'none':'block'}}"
             "function go(c){fetch('/audio/'+c).then(r=>r.json()).then(show)}"
@@ -4034,6 +4036,39 @@ void handleAudioEcho() {
 void handleAudioLevel() {
   const int ms = statusServer.hasArg("ms") ? statusServer.arg("ms").toInt() : 500;
   sendAudioResult(audioRequestLevel(ms));
+}
+
+void handleAudioLoopback() {
+  const int f = statusServer.hasArg("f") ? statusServer.arg("f").toInt() : 1000;
+  const int ms = statusServer.hasArg("ms") ? statusServer.arg("ms").toInt() : 1000;
+  sendAudioResult(audioRequestLoopback(f, ms));
+}
+
+void handleAudioCapture() {
+  size_t count = 0;
+  const int16_t* pcm = audioLoopbackCapture(count);
+  if (!pcm) {
+    statusServer.send(404, "text/plain", "aucune capture");
+    return;
+  }
+  // PCM brut 16 bits mono petit-boutiste, 16 kHz.
+  statusServer.send_P(200, "application/octet-stream", reinterpret_cast<const char*>(pcm),
+                      count * sizeof(int16_t));
+}
+
+void handleAudioDrive() {
+  if (statusServer.hasArg("clk") && statusServer.hasArg("data")) {
+    audioSetDrive(constrain(statusServer.arg("clk").toInt(), 0, 3),
+                  constrain(statusServer.arg("data").toInt(), 0, 3));
+  }
+  sendAudioResult(true);
+}
+
+// Phrase fixe : verifie toute la chaine TTS et les nombres vaudois.
+void handleAudioVoice() {
+  const bool accepted = audioReady() && storedGeminiKey[0] && !speechBusy() && !audioBusy() && !assistantBusy();
+  if (accepted) toggleSpeech("Bonjour, ici FlightDesk. Altitude 1790 mètres, vitesse 285 km/h, cap 94.");
+  sendAudioResult(accepted);
 }
 
 void handleAudioVolume() {
@@ -5263,6 +5298,10 @@ void setup() {
   statusServer.on("/audio/chime", HTTP_GET, handleAudioChime);
   statusServer.on("/audio/echo", HTTP_GET, handleAudioEcho);
   statusServer.on("/audio/level", HTTP_GET, handleAudioLevel);
+  statusServer.on("/audio/loopback", HTTP_GET, handleAudioLoopback);
+  statusServer.on("/audio/capture", HTTP_GET, handleAudioCapture);
+  statusServer.on("/audio/drive", HTTP_GET, handleAudioDrive);
+  statusServer.on("/audio/voice", HTTP_GET, handleAudioVoice);
   statusServer.on("/audio/volume", HTTP_GET, handleAudioVolume);
   statusServer.on("/audio/confirm", HTTP_GET, handleAudioConfirm);
   statusServer.begin();
