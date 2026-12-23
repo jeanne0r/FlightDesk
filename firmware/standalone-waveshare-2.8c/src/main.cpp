@@ -321,6 +321,7 @@ int jokeFingerprintNext = 0;
 volatile bool jokeRequested = false;
 volatile bool jokeInProgress = false;
 int lastJokeHttpCode = 0;
+bool trashJokes = false;  // GAGS LOURDS (comme le Ball) ; défaut : gags doux
 char weatherStatus[48] = "";
 volatile bool weatherRequested = false;
 volatile bool weatherInProgress = false;
@@ -1904,6 +1905,9 @@ void drawMenuPanel(uint16_t green, uint16_t text, uint16_t panel) {
       snprintf(range, sizeof(range), "%d", ranges[i]);
       drawTextCentered(x + 32, 225, range, active ? green : text, 1);
     }
+    fillRoundRect(140, 256, 200, 32, 10, trashJokes ? rgb565(19, 63, 30) : rgb565(12, 26, 16));
+    drawRoundRect(140, 256, 200, 32, 10, green);
+    drawTextCentered(240, 266, trashJokes ? "GAGS LOURDS" : "GAGS DOUX", trashJokes ? green : text, 1);
     fillRoundRect(100, 296, 128, 30, 10, rgb565(12, 26, 16));
     drawRoundRect(100, 296, 128, 30, 10, green);
     drawTextCentered(164, 306, "WIFI SETUP", text, 1);
@@ -2529,6 +2533,21 @@ void loadJokeHistory() {
   }
 }
 
+void loadJokeStyle() {
+  if (prefs.begin("flightdesk", true)) {
+    trashJokes = prefs.getBool("trash_jokes", false);
+    prefs.end();
+  }
+}
+
+void toggleJokeStyle() {
+  trashJokes = !trashJokes;
+  if (prefs.begin("flightdesk", false)) {
+    prefs.putBool("trash_jokes", trashJokes);
+    prefs.end();
+  }
+}
+
 void rememberJoke(const char* joke) {
   if (jokeHistoryCount == kJokeHistorySize) {
     for (int i = 1; i < kJokeHistorySize; ++i) {
@@ -2806,9 +2825,15 @@ void fetchJoke() {
       return;
     }
   }
-  String prompt = "Raconte une seule blague volontairement tres nulle sur les avions, en francais. "
-                  "Deux phrases maximum, 220 caracteres maximum, sans titre, sans markdown ni emoji. "
-                  "Invente une blague differente de toutes celles ci, sans reprendre la meme chute: ";
+  // Mêmes consignes que le Ball (REGL -> PREFS : GAGS TRASH / GAGS DOUX).
+  String prompt = trashJokes
+      ? "Ecris une blague trash pour adultes, en francais, sur une situation en avion ou a l'aeroport. "
+        "Humour noir, absurde ou mechant avec une vraie chute. Tu peux jurer franchement. "
+        "Une situation banale derape, ou une remarque bien vacharde change tout. "
+        "Pas de devinette, de calembour ni de morale. "
+      : "Raconte une seule blague volontairement tres nulle sur les avions, en francais. ";
+  prompt += "Deux phrases maximum, 220 caracteres maximum, sans titre, sans markdown ni emoji. "
+            "Invente une blague differente de toutes celles ci, sans reprendre la meme chute: ";
   for (int i = 0; i < jokeHistoryCount; ++i) {
     prompt += "\n- ";
     prompt += jokeHistory[i];
@@ -3157,6 +3182,7 @@ void handleStatus() {
     doc["selected"]["enriched"] = p.enriched;
   }
   doc["git"] = FLIGHTDESK_GIT_REV;
+  doc["trash_jokes"] = trashJokes;
   JsonObject audioStatus = doc["audio"].to<JsonObject>();
   audioFillStatus(audioStatus);
   audioStatus["wiring_confirmed"] = audioWiringConfirmed();
@@ -3639,6 +3665,7 @@ void handleTap(uint16_t x, uint16_t y) {
         if (index < 4) setRadarRange(ranges[index]);
         return;
       }
+      if (inRect(x, y, 140, 254, 200, 34)) { toggleJokeStyle(); return; }
       if (inRect(x, y, 96, 290, 138, 44)) { startWifiPortal(); return; }
       if (inRect(x, y, 246, 290, 128, 44)) {
         appView = AppView::Radar;
@@ -3914,6 +3941,7 @@ void setup() {
   initImu();
   loadWifiSettings();
   loadJokeHistory();
+  loadJokeStyle();
   loadLocationSettings();
   connectWifi();
   statusServer.on("/status", HTTP_GET, handleStatus);
