@@ -3289,7 +3289,14 @@ void connectWifi() {
 void initOta() {
   if (otaStarted || WiFi.status() != WL_CONNECTED) return;
   ArduinoOTA.setHostname("flightdesk-waveshare-28c");
-  ArduinoOTA.onStart([]() { Serial.println("[OTA] Start"); });
+  ArduinoOTA.onStart([]() {
+    Serial.println("[OTA] Start");
+    Preferences audioPrefs;
+    if (audioPrefs.begin("audio", false)) {
+      audioPrefs.putUChar("bootfail", 0);
+      audioPrefs.end();
+    }
+  });
   ArduinoOTA.onEnd([]() { Serial.println("[OTA] End"); });
   ArduinoOTA.onError([](ota_error_t error) { Serial.printf("[OTA] Error %u\n", error); });
   ArduinoOTA.begin();
@@ -3883,14 +3890,53 @@ void setup() {
   requestGeminiTest();
   bootMs = millis();
   printStatus();
-  // En dernier : ferme le port série (GPIO43 devient l'entrée du micro).
   loadAudioSettings();
-  audioBegin();
+  // L'audio démarre plus tard dans loop() : l'OTA reste joignable même si l'I2S plante.
+}
+
+// Démarrage différé et protégé de l'audio.
+// Après 3 redémarrages consécutifs pendant l'init audio, l'audio est sauté
+// jusqu'au prochain flash (compteur NVS remis à zéro après 60 s stables).
+constexpr uint32_t kAudioStartDelayMs = 15000;
+constexpr uint32_t kAudioStableMs = 60000;
+constexpr uint8_t kAudioMaxBootFails = 3;
+bool audioStartDone = false;
+bool audioStableMarked = false;
+uint32_t audioStartedAtMs = 0;
+
+void serviceAudioStart(uint32_t now) {
+  if (!audioStartDone && now - bootMs >= kAudioStartDelayMs) {
+    audioStartDone = true;
+    Preferences audioPrefs;
+    uint8_t fails = 0;
+    if (audioPrefs.begin("audio", false)) {
+      fails = audioPrefs.getUChar("bootfail", 0);
+      if (fails < kAudioMaxBootFails) audioPrefs.putUChar("bootfail", fails + 1);
+      audioPrefs.end();
+    }
+    if (fails >= kAudioMaxBootFails) {
+      Serial.println("[AUDIO] Saute apres 3 echecs consecutifs");
+      return;
+    }
+    // Ferme le port série : GPIO43 devient l'entrée du micro.
+    audioBegin();
+    audioStartedAtMs = now;
+  }
+  if (audioStartDone && !audioStableMarked && audioStartedAtMs &&
+      now - audioStartedAtMs >= kAudioStableMs) {
+    audioStableMarked = true;
+    Preferences audioPrefs;
+    if (audioPrefs.begin("audio", false)) {
+      audioPrefs.putUChar("bootfail", 0);
+      audioPrefs.end();
+    }
+  }
 }
 
 void loop() {
   const uint32_t now = millis();
   statusServer.handleClient();
+  serviceAudioStart(now);
 
   if (WiFi.status() == WL_CONNECTED) {
     initOta();

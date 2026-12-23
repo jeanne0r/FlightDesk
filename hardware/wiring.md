@@ -19,7 +19,7 @@ Conséquences :
 
 - l'USB natif (D+/D-) n'est plus disponible ; le Type-C passe par le CH343 et le flash reste possible ;
 - GPIO43 (TXD) est l'entrée du micro : le port série se ferme quand l'audio démarre
-  (fin de `setup()`). Diagnostics ensuite via `http://<ip>:8081/status` ;
+  (15 s après le démarrage, pour garder une fenêtre OTA). Diagnostics ensuite via `http://<ip>:8081/status` ;
 - GPIO0 est une broche de boot : l'entrée DIN de l'ampli ne la tire pas, le démarrage reste normal.
   Ne pas appuyer sur BOOT pendant une lecture ;
 - RXD (GPIO44), SDA et SCL ne sont pas utilisés par l'audio.

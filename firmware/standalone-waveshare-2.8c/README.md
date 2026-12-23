@@ -65,7 +65,9 @@ Câblage : voir [`hardware/wiring.md`](../../hardware/wiring.md). Code dans
 `src/audio_io.cpp`. I2S full-duplex à 16 kHz sur GPIO19 (BCLK), GPIO20 (LRCLK),
 GPIO0 (vers l'ampli) et GPIO43 (depuis le micro). Le port série se ferme quand
 l'audio démarre ; `-DFLIGHTDESK_AUDIO=0` le désactive et rend le port série.
-Page de test : `http://<ip>:8081/audio`. L'état apparaît dans `/status` sous `audio`.
+L'audio démarre 15 s après le boot : si l'init I2S plante, l'OTA reste
+joignable pendant ce délai. Après 3 échecs consécutifs, l'audio est sauté
+jusqu'au prochain flash OTA. Page de test : `http://<ip>:8081/audio`. L'état apparaît dans `/status` sous `audio`.
 
 ## Compilation et flash
 
