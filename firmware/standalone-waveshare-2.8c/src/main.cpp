@@ -725,7 +725,9 @@ void lcdReset() {
   setExio(kExioLcdReset, false);
   delay(10);
   setExio(kExioLcdReset, true);
-  delay(50);
+  // Après un redémarrage logiciel (OTA), le ST7701 sort du mode actif : il lui faut
+  // 120 ms avant l'ordre de réveil, sinon l'écran reste noir jusqu'à la coupure du courant.
+  delay(150);
 }
 
 void initSt7701Registers() {
