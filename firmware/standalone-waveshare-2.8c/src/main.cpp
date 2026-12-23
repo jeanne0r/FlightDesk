@@ -3902,6 +3902,7 @@ void handleStatus() {
   doc["reset_reason"] = static_cast<int>(esp_reset_reason());
   doc["previous_network_stage"] = previousNetworkStage;
   doc["network_stage"] = networkStage;
+  doc["tile_disk_cache"] = tileCacheReady;
   doc["nav_auto_hide"] = autoNav.load();
   doc["male_voice"] = maleVoice.load();
   doc["voice_http_code"] = voiceHttp.load();
@@ -5184,7 +5185,9 @@ void setup() {
     Serial.println("[TRAFFIC] PSRAM plane buffers KO");
   }
   if (!trafficPayloadBuffer) Serial.println("[TRAFFIC] PSRAM payload buffer KO");
-  tileCacheReady = LittleFS.begin(true);
+  // RGB DMA reads PSRAM continuously. Avoid flash filesystem operations
+  // while the display is active after crashes during map tile access.
+  tileCacheReady = false;
   initTouch();
   initImu();
   loadWifiSettings();
