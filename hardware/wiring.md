@@ -28,13 +28,15 @@ La carte a deux ports USB-C :
 - **USB** : relié à GPIO19/20, donc à BCLK/LRCLK. Alimenter uniquement avec un câble
   **charge seule** (sans fils de données). Jamais avec un câble data branché à un PC ou à
   un chargeur (certains chargeurs relient D+ et D-, ce qui court-circuiterait BCLK et LRCLK).
-  Constaté le 23.12.2026 : sur chargeur, BCLK et LRCLK sont mesurées tantôt reliées, tantôt
-  polarisées, et le grésillement va et vient sans rien changer. Branché sur un Mac : plus de son.
-  Contrôle : `/status` → `audio.clock_lines` (mesuré au démarrage) devrait valoir `libres`.
+  Contrôle : `/status` → `audio.clock_lines` devrait valoir `libres`.
 - **UART** : passe par le CH343P. Quand il est branché, l'aiguillage U10 (FSUSB42) relie
   l'UART0 de l'ESP au CH343 et déconnecte TXD/RXD de J9 : l'audio est muet, sans risque.
   À réserver au flash par câble (hypothèse : SEL dérivé de ce port, non vérifié sur le schéma).
-- Batterie seule : OK.
+- Batterie seule : l'écran marche, mais pas le son (constaté le 23.12.2026, cause non
+  recherchée ; la broche 5V de J9 n'est peut-être pas alimentée sur batterie).
+
+Grésillement ou silence : vérifier d'abord la prise J9. Le 23.12.2026, des broches pliées
+dans le connecteur mettaient D+ et D- en contact, par moments puis en permanence.
 
 ## Démarrage
 
