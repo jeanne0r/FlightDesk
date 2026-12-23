@@ -12,6 +12,8 @@
 #include <atomic>
 #include <memory>
 #include <mbedtls/base64.h>
+#include <esp_system.h>
+#include "voice_response.h"
 
 #include "driver/spi_master.h"
 #include "esp_heap_caps.h"
@@ -3286,28 +3288,8 @@ void fetchSpeech() {
   if (received <= 0 || size_t(received) != payload.length()) return;
   Buffer pcm(static_cast<uint8_t*>(ps_malloc(pcmCapacity)), free);
   if (!pcm) return;
-  JsonDocument filter;
-  filter["steps"][0]["type"] = true;
-  filter["steps"][0]["content"][0]["type"] = true;
-  filter["steps"][0]["content"][0]["data"] = true;
-  JsonDocument response(&trafficJsonAllocator);
-  if (deserializeJson(response, response_data.get(), payload.length(), DeserializationOption::Filter(filter))) return;
-
-  size_t pcm_size = 0;
-  for (JsonObject step : response["steps"].as<JsonArray>()) {
-    if (strcmp(step["type"] | "", "model_output") != 0) continue;
-    for (JsonObject output : step["content"].as<JsonArray>()) {
-      if (strcmp(output["type"] | "", "audio") != 0) continue;
-      JsonString encoded = output["data"].as<JsonString>();
-      if (!encoded.size()) continue;
-      size_t decoded_size = 0;
-      if (mbedtls_base64_decode(pcm.get() + pcm_size, pcmCapacity - pcm_size,
-                               &decoded_size, reinterpret_cast<const uint8_t *>(encoded.c_str()), encoded.size()) != 0) {
-        return;
-      }
-      pcm_size += decoded_size;
-    }
-  }
+  const size_t pcm_size = decodeVoiceResponse(response_data.get(), payload.length(),
+                                               pcm.get(), pcmCapacity);
   if (!pcm_size || pcm_size % sizeof(int16_t)) return;
 
   voiceResult = reinterpret_cast<int16_t*>(pcm.release());
@@ -3884,6 +3866,8 @@ void handleStatus() {
     doc["selected"]["enriched"] = p.enriched;
   }
   doc["git"] = FLIGHTDESK_GIT_REV;
+  doc["uptime_s"] = millis() / 1000;
+  doc["reset_reason"] = static_cast<int>(esp_reset_reason());
   doc["nav_auto_hide"] = autoNav.load();
   doc["male_voice"] = maleVoice.load();
   doc["voice_http_code"] = voiceHttp.load();
@@ -4890,7 +4874,9 @@ void fetchAssistantReply() {
   if (spoken) {
     auto data = contents[contents.size()-1]["parts"][1]["inline_data"].to<JsonObject>();
     data["mime_type"] = "audio/pcm;rate=16000";
-    data["data"] = assistantAudio;
+    // The PSRAM buffer lives until serialization finishes. Referencing it
+    // avoids ArduinoJson's 16-bit limit on owned strings.
+    data["data"] = JsonString(assistantAudio, true);
     auto config = request["generationConfig"].to<JsonObject>();
     config["responseMimeType"] = "application/json";
     config["thinkingConfig"]["thinkingBudget"] = 0;
