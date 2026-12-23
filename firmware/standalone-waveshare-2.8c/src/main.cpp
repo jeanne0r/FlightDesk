@@ -184,6 +184,11 @@ SemaphoreHandle_t networkMutex = nullptr;
 RTC_NOINIT_ATTR uint32_t networkMarker;
 RTC_NOINIT_ATTR uint32_t networkStage;
 uint32_t previousNetworkStage = 0;
+// Contexte du dernier reset : arret demande (OTA, reglages) ou subi, et duree de marche.
+RTC_NOINIT_ATTR uint32_t rtcUptimeS;
+RTC_NOINIT_ATTR uint32_t rtcPlannedRestart;
+uint32_t previousUptimeS = 0;
+bool previousRestartPlanned = false;
 constexpr uint32_t kNetworkMarker = 0x46444e57;
 
 enum class NetworkWork : uint32_t {
@@ -3952,6 +3957,8 @@ void handleStatus() {
   doc["git"] = FLIGHTDESK_GIT_REV;
   doc["uptime_s"] = millis() / 1000;
   doc["reset_reason"] = static_cast<int>(esp_reset_reason());
+  doc["previous_uptime_s"] = previousUptimeS;
+  doc["previous_restart_planned"] = previousRestartPlanned;
   doc["previous_network_stage"] = previousNetworkStage;
   doc["network_stage"] = networkStage;
   doc["tile_disk_cache"] = tileCacheReady;
@@ -4095,6 +4102,7 @@ void handleAudioConfirm() {
     audioPrefs.end();
   }
   statusServer.send(200, "text/plain", "ok, redemarrage");
+  rtcPlannedRestart = kNetworkMarker;
   delay(300);
   ESP.restart();
 }
@@ -4228,7 +4236,7 @@ void initOta() {
       audioPrefs.end();
     }
   });
-  ArduinoOTA.onEnd([]() { Serial.println("[OTA] End"); });
+  ArduinoOTA.onEnd([]() { rtcPlannedRestart = kNetworkMarker; Serial.println("[OTA] End"); });
   ArduinoOTA.onError([](ota_error_t error) { Serial.printf("[OTA] Error %u\n", error); });
   ArduinoOTA.begin();
   otaStarted = true;
@@ -5260,7 +5268,13 @@ void requestPlaneEnrich(int index) {
 }  // namespace
 
 void setup() {
-  if (networkMarker == kNetworkMarker) previousNetworkStage = networkStage;
+  if (networkMarker == kNetworkMarker) {
+    previousNetworkStage = networkStage;
+    previousUptimeS = rtcUptimeS;
+    previousRestartPlanned = rtcPlannedRestart == kNetworkMarker;
+  }
+  rtcUptimeS = 0;
+  rtcPlannedRestart = 0;
   networkMarker = kNetworkMarker;
   networkStage = 0;
   networkMutex = xSemaphoreCreateMutex();
@@ -5366,6 +5380,7 @@ void serviceAudioStart(uint32_t now) {
 
 void loop() {
   const uint32_t now = millis();
+  rtcUptimeS = now / 1000;
   statusServer.handleClient();
   serviceAudioStart(now);
 
