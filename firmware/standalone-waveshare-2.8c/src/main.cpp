@@ -19,6 +19,7 @@
 
 #include "driver/spi_master.h"
 #include "esp_heap_caps.h"
+#include "esp32s3/rom/rtc.h"
 #include "esp_lcd_panel_ops.h"
 #include "esp_lcd_panel_rgb.h"
 
@@ -187,6 +188,9 @@ uint32_t previousNetworkStage = 0;
 // Contexte du dernier reset : arret demande (OTA, reglages) ou subi, et duree de marche.
 RTC_NOINIT_ATTR uint32_t rtcUptimeS;
 RTC_NOINIT_ATTR uint32_t rtcPlannedRestart;
+RTC_NOINIT_ATTR uint32_t rtcResetMarker;
+RTC_NOINIT_ATTR uint32_t rtcResetReason;
+int bootResetReason = 0;
 uint32_t previousUptimeS = 0;
 bool previousRestartPlanned = false;
 constexpr uint32_t kNetworkMarker = 0x46444e57;
@@ -513,6 +517,15 @@ void toggleSpeech(const String& text) {
 void startVoiceQuestion();
 void updateAssistantContext();
 
+// Redémarrage volontaire par reset numérique complet (voir ensureFullReset).
+void restartBoard() {
+  rtcPlannedRestart = kNetworkMarker;
+  rtcResetReason = ESP_RST_SW;
+  rtcResetMarker = kNetworkMarker;
+  software_reset();
+  while (true) {}
+}
+
 const char* activeWifiSsid();
 void requestPlaneEnrich(int index);
 void copyFrenchForScreen(char* dst, size_t capacity, const char* src);
@@ -725,8 +738,7 @@ void lcdReset() {
   setExio(kExioLcdReset, false);
   delay(10);
   setExio(kExioLcdReset, true);
-  // Après un redémarrage logiciel (OTA), le ST7701 sort du mode actif : il lui faut
-  // 120 ms avant l'ordre de réveil, sinon l'écran reste noir jusqu'à la coupure du courant.
+  // Le ST7701 demande 120 ms avant l'ordre de réveil s'il était actif avant le reset.
   delay(150);
 }
 
@@ -3958,7 +3970,8 @@ void handleStatus() {
   }
   doc["git"] = FLIGHTDESK_GIT_REV;
   doc["uptime_s"] = millis() / 1000;
-  doc["reset_reason"] = static_cast<int>(esp_reset_reason());
+  doc["reset_reason"] = bootResetReason;
+  doc["reset_reason_hw"] = static_cast<int>(rtc_get_reset_reason(0));
   doc["previous_uptime_s"] = previousUptimeS;
   doc["previous_restart_planned"] = previousRestartPlanned;
   doc["previous_network_stage"] = previousNetworkStage;
@@ -4104,9 +4117,8 @@ void handleAudioConfirm() {
     audioPrefs.end();
   }
   statusServer.send(200, "text/plain", "ok, redemarrage");
-  rtcPlannedRestart = kNetworkMarker;
   delay(300);
-  ESP.restart();
+  restartBoard();
 }
 
 void loadAudioSettings() {
@@ -4238,7 +4250,11 @@ void initOta() {
       audioPrefs.end();
     }
   });
-  ArduinoOTA.onEnd([]() { rtcPlannedRestart = kNetworkMarker; Serial.println("[OTA] End"); });
+  ArduinoOTA.onEnd([]() {
+    Serial.println("[OTA] End");
+    delay(100);  // laisse partir la confirmation vers l'ordinateur
+    restartBoard();
+  });
   ArduinoOTA.onError([](ota_error_t error) { Serial.printf("[OTA] Error %u\n", error); });
   ArduinoOTA.begin();
   otaStarted = true;
@@ -5269,7 +5285,26 @@ void requestPlaneEnrich(int index) {
 
 }  // namespace
 
+// ESP.restart() et les plantages ne réinitialisent que les processeurs. Le bus RGB, son DMA
+// et l'I2S gardent leur état : écran noir après une OTA jusqu'à la coupure du courant.
+// On enchaîne donc sur un reset numérique complet, en gardant la cause d'origine.
+void ensureFullReset() {
+  const RESET_REASON reason = rtc_get_reset_reason(0);
+  const bool cpuOnly = reason == RTC_SW_CPU_RESET || reason == TG0WDT_CPU_RESET ||
+                       reason == TG1WDT_CPU_RESET || reason == RTCWDT_CPU_RESET;
+  if (cpuOnly) {
+    rtcResetReason = esp_reset_reason();
+    rtcResetMarker = kNetworkMarker;
+    software_reset();
+    while (true) {}
+  }
+  bootResetReason = reason == RTC_SW_SYS_RESET && rtcResetMarker == kNetworkMarker
+                        ? static_cast<int>(rtcResetReason) : static_cast<int>(esp_reset_reason());
+  rtcResetMarker = 0;
+}
+
 void setup() {
+  ensureFullReset();
   if (networkMarker == kNetworkMarker) {
     previousNetworkStage = networkStage;
     previousUptimeS = rtcUptimeS;
