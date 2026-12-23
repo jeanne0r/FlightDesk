@@ -21,7 +21,7 @@ d'avion.
 - La fiche affiche le départ et l'arrivée lorsque connus. Touche la photo
   pour l'agrandir. La carte et les images sont chargées par Wi-Fi.
 - **RÉGL** permet de saisir un NPA, modifier le rayon et régler la luminosité.
-  **PREFS** règle le ton des gags et le périmètre de l'assistant.
+  **PREFS** permet de choisir **GAGS DOUX** (par défaut) ou **GAGS LOURDS** et de régler le périmètre de l’assistant.
 - **DÉTAILS** et **GAG** affichent du texte que l'on peut faire défiler. Les gags
   viennent de Gemini avec une réserve locale en cas de panne. Leur historique évite les répétitions et survit au redémarrage.
 - **IA → ÉCRIRE** ouvre le clavier tactile. Gemini garde les huit derniers

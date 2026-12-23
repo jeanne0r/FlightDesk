@@ -253,7 +253,7 @@ constexpr int kPhotoH = 70;
 constexpr int kPhotoZoomW = 336;
 constexpr int kPhotoZoomH = 224;
 uint8_t backlightPercent = 78;
-std::atomic<bool> trashJokes{true};
+std::atomic<bool> trashJokes{false};
 std::atomic<bool> openAssistant{true};
 bool preferencesOpen = false;
 bool photoOpen = false;
@@ -2218,7 +2218,7 @@ void drawMenuPanel(uint16_t green, uint16_t text, uint16_t panel) {
     fillRoundRect(72, 96, 336, 276, 22, rgb565(8, 20, 24));
     drawRoundRect(72, 96, 336, 276, 22, green);
     drawTextCentered(240, 120, "PREFERENCES", green, 2);
-    drawButton(100, 148, 280, 32, trashJokes.load() ? "GAGS TRASH" : "GAGS DOUX", green, text);
+    drawButton(100, 148, 280, 32, trashJokes.load() ? "GAGS LOURDS" : "GAGS DOUX", green, text);
     drawButton(100, 184, 280, 32, openAssistant.load() ? "IA LIBRE" : "IA AVIATION", green, text);
     drawButton(100, 220, 280, 32, autoNav.load() ? "BARRE AUTO" : "BARRE FIXE", green, text);
     drawButton(100, 256, 280, 32, maleVoice.load() ? "VOIX HOMME" : "VOIX FEMME", green, text);
@@ -3502,12 +3502,13 @@ void fetchJoke() {
     }
   }
   String prompt = trashJokes.load()
-      ? "Écris une blague trash pour adultes en français. Humour noir, absurde ou mordant, avec une vraie chute. "
-        "Tu peux jurer franchement. Évite les jeux de mots faciles et les attaques contre un groupe protégé."
-      : "Écris une blague courte et absurde en français, avec une vraie chute et sans vulgarité.";
-  prompt += " Deux phrases maximum, 220 caractères maximum, sans titre ni Markdown. "
-            "Écris les nombres en utilisant septante, huitante et nonante. "
-            "Varie les sujets et évite de reprendre ces chutes : ";
+      ? "Écris une blague trash pour adultes, en français, sur une situation en avion ou à l’aéroport. "
+        "Humour noir, absurde ou méchant avec une vraie chute. Tu peux jurer franchement. "
+        "Une situation banale dérape, ou une remarque bien vacharde change tout. "
+        "Pas de devinette, de calembour ni de morale. "
+      : "Raconte une blague volontairement très nulle sur les avions, en français, sans vulgarité. ";
+  prompt += "Deux phrases maximum, 220 caractères maximum, sans titre, sans Markdown ni emoji. "
+            "Utilise septante, huitante et nonante. Évite ces chutes déjà racontées : ";
   for (int i = 0; i < jokeHistoryCount; ++i) {
     prompt += "\n- ";
     prompt += jokeHistory[i];
@@ -3669,7 +3670,7 @@ void loadLocationSettings() {
   radarRangeKm = (savedRange == 20 || savedRange == 50 || savedRange == 100 || savedRange == 250)
                      ? savedRange : 50;
   backlightPercent = constrain(static_cast<int>(prefs.getUChar("brightness", 78)), 10, 100);
-  trashJokes.store(prefs.getBool("trash_jokes", true));
+  trashJokes.store(prefs.getBool("trash_jokes", false));
   openAssistant.store(prefs.getBool("open_assistant", true));
   prefs.end();
   copyClean(homePostal, sizeof(homePostal), savedHomePostal.c_str(), "1188");
