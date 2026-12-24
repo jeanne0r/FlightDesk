@@ -70,8 +70,8 @@ Commande à distance : `/music?do=play&n=0..3` et `/music?do=stop`.
 haute pendant la charge.
 
 **ALERTES** signale par un bandeau de 15 secondes un code d’urgence 7500, 7600 ou 7700
-sur tout le radar, un hélicoptère à moins de 10 km de la maison, un appareil militaire
-ou rare à moins de 50 km. Toucher le bandeau ouvre la fiche. Un appareil n’alerte
+sur tout le radar, et un appareil militaire ou rare à moins de 50 km de la maison. Les
+hélicoptères ordinaires ne sont pas signalés. Toucher le bandeau ouvre la fiche. Un appareil n’alerte
 qu’une fois par heure. Le carillon se tait de 22 h à 7 h. L’alerte attend que le radar
 soit affiché et libre, se limite au rayon choisi et ne fonctionne pas en veille.
 
@@ -144,6 +144,7 @@ Pages du port 8081, sans mot de passe : à réserver au réseau local.
 - `/crash` : le dernier plantage. `python3 tools/crash.py <ip>` le traduit en lignes de code,
   grâce aux `firmware.elf` gardés dans `.pio/elf` à chaque envoi.
 - `/screen` : copie de l'écran (RGB565 brut, 480 x 480), refusée si le portail Wi-Fi est actif.
+- `/tap?x=240&y=200` : simule un toucher ; avec `tox` et `toy`, un glissement.
 - `/follow?hex=<hex>` suit un avion (sans `hex` : le plus rapide), `/follow?do=stop` arrête.
 - Un firmware reçu par OTA est confirmé après une minute avec l'écran, le Wi-Fi et l'OTA actifs.
   S'il redémarre avant, l'ancien revient. **Ne pas couper le courant pendant cette minute.**

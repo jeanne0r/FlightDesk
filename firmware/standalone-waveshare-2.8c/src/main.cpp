@@ -44,6 +44,7 @@
 #include "alert_rules.h"
 #include "battery_level.h"
 #include "night_mode.h"
+#include "slider.h"
 #include "music.h"
 #include "follow.h"
 #include "remote_log.h"
@@ -1736,7 +1737,7 @@ void checkAlerts() {
     const LivePlane& p = livePlanes[i];
     if (!p.hex[0]) continue;
     const double km = distanceKm(homeLat, homeLon, p.lat, p.lon);
-    const AlertKind kind = classifyAlert(p.squawk, p.military, p.icon == AircraftIcon::Helicopter, p.type, km);
+    const AlertKind kind = classifyAlert(p.squawk, p.military, p.type, km);
     if (kind == AlertKind::None || !alertMemory.shouldAlert(p.hex, kind, now)) continue;
     if (kind > bestKind || (kind == bestKind && km < bestKm)) {
       best = i;
@@ -2457,6 +2458,20 @@ void drawListen(int x, int y, uint16_t green, uint16_t text) {
   if (audioReady()) drawButton(x, y, 90, 34, speechBusy() ? "STOP" : "ÉCOUTER", green, text);
 }
 
+void drawSlider(int y, const char* name, int value, uint16_t accent, uint16_t text) {
+  const int knob = sliderKnobX(value);
+  const int middle = y + kSliderH / 2;
+  fillRoundRect(kSliderX, y, kSliderW, kSliderH, 18, rgb565(14, 19, 16));
+  fillRoundRect(kSliderX, y, knob + kSliderKnob + 5 - kSliderX, kSliderH, 18, rgb565(19, 63, 30));
+  drawRoundRect(kSliderX, y, kSliderW, kSliderH, 18, rgb565(55, 75, 58));
+  fillCircle(knob, middle, kSliderKnob, accent);
+  char label[32];
+  snprintf(label, sizeof(label), "%s%s %d %%", name, nightActive ? " NUIT" : "", value);
+  // Le texte se place du cote libre pour ne jamais passer sous le bouton.
+  const int width = textWidth(label, 1);
+  drawText(knob > kRadarCx ? kSliderX + 18 : kSliderX + kSliderW - 18 - width, y + 12, label, text, 1);
+}
+
 void drawMenuPanel(uint16_t green, uint16_t text, uint16_t panel) {
   if (appView == AppView::Settings && postalKeyboardOpen) {
     blendRoundRect(72, 70, 336, 340, 22, rgb565(0, 10, 9), 242);
@@ -2575,15 +2590,8 @@ void drawMenuPanel(uint16_t green, uint16_t text, uint16_t panel) {
       snprintf(range, sizeof(range), "%d km", ranges[i]);
       drawTextCentered(x + 35, 226, range, active ? green : text, 1);
     }
-    char level[32];
-    for (int i = 0; i < 2; ++i) {
-      const int y = 256 + i * 42;
-      snprintf(level, sizeof(level), "%s%s %u %%", i ? "VOLUME" : "LUMINOSITÉ", nightActive ? " NUIT" : "",
-               (i ? volume : brightness).current(nightActive));
-      drawTextCentered(240, y + 12, level, text, 1);
-      drawButton(88, y, 62, 37, "-", green, text);
-      drawButton(330, y, 62, 37, "+", green, text);
-    }
+    drawSlider(256, "LUMINOSITÉ", brightness.current(nightActive), green, text);
+    drawSlider(298, "VOLUME", volume.current(nightActive), green, text);
     drawButton(166, bottomY, halfW, bottomH, "FERMER", green, text);
     return;
   }
@@ -2612,11 +2620,7 @@ void drawMenuPanel(uint16_t green, uint16_t text, uint16_t panel) {
     drawTextCentered(240, 220, audioReady() ? (info.status[0] ? info.status : "CHOISIS UNE RADIO") : "AUDIO INDISPONIBLE",
                      info.active ? orange : text, 1);
     if (info.active) drawWrappedText(88, 244, 304, 2, info.title, text, 0);
-    drawButton(88, 298, 62, 37, "-", green, text);
-    drawButton(330, 298, 62, 37, "+", green, text);
-    char level[32];
-    snprintf(level, sizeof(level), "VOLUME%s %u %%", nightActive ? " NUIT" : "", volume.current(nightActive));
-    drawTextCentered(240, 311, level, text, 1);
+    drawSlider(298, "VOLUME", volume.current(nightActive), green, text);
     drawButton(leftX, bottomY, halfW, bottomH, "STOP", info.active ? orange : green, text);
     drawButton(rightX, bottomY, halfW, bottomH, "RETOUR", green, text);
     return;
@@ -2745,10 +2749,8 @@ void drawAlert(uint16_t text) {
   const int index = alertVisible() ? alertPlane() : -1;
   if (index < 0) return;
   const LivePlane& p = livePlanes[index];
-  const uint16_t color = alertKind == AlertKind::Emergency ? rgb565(255, 92, 80) :
-                         alertKind == AlertKind::Helicopter ? rgb565(255, 190, 90) : rgb565(102, 200, 255);
-  const char* reason = alertKind == AlertKind::Helicopter ? "HÉLICOPTÈRE" :
-                       alertKind == AlertKind::Rare ? (p.military ? "MILITAIRE" : "AVION RARE") :
+  const uint16_t color = alertKind == AlertKind::Emergency ? rgb565(255, 92, 80) : rgb565(102, 200, 255);
+  const char* reason = alertKind == AlertKind::Rare ? (p.military ? "MILITAIRE" : "AVION RARE") :
                        !strcmp(p.squawk, "7600") ? "PANNE RADIO 7600" :
                        !strcmp(p.squawk, "7500") ? "ALERTE 7500" : "URGENCE 7700";
   char line[64];
@@ -3230,10 +3232,7 @@ void initBacklight() {
   applyBacklight();
 }
 
-void changeBrightness(int offset) {
-  // La nuit, des pas plus fins et un minimum plus bas.
-  if (!brightness.adjust(nightActive, nightActive ? offset / 2 : offset, nightActive ? 5 : 10)) return;
-  applyBacklight();
+void saveBrightness() {
   if (prefs.begin("flightdesk", false)) {
     prefs.putUChar("brightness", brightness.day);
     prefs.putUChar("bright_night", brightness.night);
@@ -5430,8 +5429,31 @@ void serviceVoice() {
   }
 }
 
-void changeVolume(int delta) {
-  if (volume.adjust(nightActive, delta, 0)) saveVolume();
+enum class Slider : uint8_t { None, Brightness, Volume };
+Slider activeSlider = Slider::None;
+
+Slider sliderAt(uint16_t x, uint16_t y) {
+  const bool settings = appView == AppView::Settings && !infoOpen && !wifiOpen && !preferencesOpen &&
+                        !postalKeyboardOpen && !ownerKeyboard;
+  if (settings && inRect(x, y, kSliderX, 256, kSliderW, kSliderH)) return Slider::Brightness;
+  if ((settings || appView == AppView::Music) && inRect(x, y, kSliderX, 298, kSliderW, kSliderH)) return Slider::Volume;
+  return Slider::None;
+}
+
+// L'effet suit le doigt ; la memoire n'est ecrite qu'au relachement.
+void moveSlider(int x) {
+  const int value = sliderValue(x);
+  if (activeSlider == Slider::Brightness) {
+    if (brightness.set(nightActive, value, nightActive ? 5 : 10)) applyBacklight();
+  } else if (volume.set(nightActive, value, 0)) {
+    audioSetVolume(volume.current(nightActive));
+  }
+}
+
+void releaseSlider() {
+  if (activeSlider == Slider::Brightness) saveBrightness();
+  else saveVolume();
+  activeSlider = Slider::None;
 }
 
 void openPlane(int plane) {
@@ -5472,9 +5494,7 @@ void handleTap(uint16_t x, uint16_t y) {
       for (int i = 0; i < kMusicStations; ++i) {
         if (inRect(x, y, i % 2 ? 244 : 88, 130 + i / 2 * 42, 148, 37)) { musicPlay(i); return; }
       }
-      if (inRect(x, y, 88, 298, 62, 37)) changeVolume(-5);
-      else if (inRect(x, y, 330, 298, 62, 37)) changeVolume(5);
-      else if (inRect(x, y, 88, 336, 152, 46)) musicStop();
+      if (inRect(x, y, 88, 336, 152, 46)) musicStop();
       else if (inRect(x, y, 240, 336, 152, 46)) appView = AppView::Radar;  // la musique continue
       return;
     }
@@ -5568,10 +5588,6 @@ void handleTap(uint16_t x, uint16_t y) {
         if (index < 4) setRadarRange(ranges[index]);
         return;
       }
-      if (inRect(x, y, 88, 256, 62, 37)) { changeBrightness(-10); return; }
-      if (inRect(x, y, 330, 256, 62, 37)) { changeBrightness(10); return; }
-      if (inRect(x, y, 88, 298, 62, 37)) { changeVolume(-5); return; }
-      if (inRect(x, y, 330, 298, 62, 37)) { changeVolume(5); return; }
       if (inRect(x, y, 88, 130, 148, 37)) { infoOpen = true; return; }
       if (inRect(x, y, 244, 130, 148, 37)) { preferencesOpen = true; return; }
       if (inRect(x, y, 244, 172, 148, 37)) { startWifiPortal(); wifiOpen = true; return; }
@@ -5678,11 +5694,53 @@ void handleTap(uint16_t x, uint16_t y) {
   }
 }
 
+// Toucher simule par /tap, pour verifier un ecran a distance. Suit le meme chemin qu'un doigt.
+struct RemoteTouch {
+  int x, y, toX, toY;
+  uint32_t startMs, durationMs;
+  bool active;
+};
+RemoteTouch remoteTouch = {};
+
+bool readRemoteTouch(uint16_t& x, uint16_t& y) {
+  const uint32_t age = millis() - remoteTouch.startMs;
+  if (age >= remoteTouch.durationMs) {
+    remoteTouch.active = false;
+    return false;
+  }
+  const float part = min(1.0f, age * 1.25f / remoteTouch.durationMs);
+  x = remoteTouch.x + (remoteTouch.toX - remoteTouch.x) * part;
+  y = remoteTouch.y + (remoteTouch.toY - remoteTouch.y) * part;
+  return true;
+}
+
+// /tap?x=240&y=200, ou un glissement : /tap?x=120&y=270&tox=300
+void handleTouchRequest() {
+  const auto value = [](const char* name, int fallback) {
+    return statusServer.hasArg(name) ? static_cast<int>(constrain(statusServer.arg(name).toInt(), 0L, 479L)) : fallback;
+  };
+  const int x = value("x", -1), y = value("y", -1);
+  if (x < 0 || y < 0 || remoteTouch.active) {
+    statusServer.send(400, "text/plain", "x et y attendus, ou toucher en cours");
+    return;
+  }
+  const int toX = value("tox", x), toY = value("toy", y);
+  const bool moving = toX != x || toY != y;
+  remoteTouch = {x, y, toX, toY, millis(), moving ? 1500u : 400u, true};
+  statusServer.send(200, "text/plain", "ok");
+}
+
 void pollTouch() {
   uint16_t x = 0;
   uint16_t y = 0;
   bool updated;
-  const bool down = readTouch(x, y, updated);
+  bool down;
+  if (remoteTouch.active) {
+    down = readRemoteTouch(x, y);
+    updated = true;
+  } else {
+    down = readTouch(x, y, updated);
+  }
   const uint32_t now = millis();
   // The GT911 can have no new report while a finger remains on the glass.
   static uint32_t lastReport = 0;
@@ -5723,8 +5781,12 @@ void pollTouch() {
     dragLastX = x;
     dragLastY = y;
     mapDragging = false;
+    activeSlider = sliderAt(x, y);
+    if (activeSlider != Slider::None) moveSlider(x);
     dragCandidate = appView == AppView::Radar && !anecdoteOpen && !photoOpen && selectedPlane < 0 && inRadarCircle(x, y) && !inBottomNav(x, y) &&
                     !(followingPlane && inRect(x, y, kFollowX, kFollowY, kFollowW, kFollowH));
+  } else if (down && touchWasDown && activeSlider != Slider::None) {
+    moveSlider(x);
   } else if (down && touchWasDown && dragCandidate) {
     const int totalDx = static_cast<int>(x) - static_cast<int>(touchStartX);
     const int totalDy = static_cast<int>(y) - static_cast<int>(touchStartY);
@@ -5755,7 +5817,9 @@ void pollTouch() {
       }
     }
   } else if (!down && touchWasDown) {
-    if (mapDragging) {
+    if (activeSlider != Slider::None) {
+      releaseSlider();
+    } else if (mapDragging) {
       saveLocationSettings();
       mapReloadAfterMs = millis() + 250;
       lastMapFetchMs = 0;
@@ -6213,6 +6277,7 @@ void setup() {
   statusServer.on("/crash", HTTP_GET, handleCrash);
   statusServer.on("/screen", HTTP_GET, handleScreen);
   statusServer.on("/follow", HTTP_GET, handleFollow);
+  statusServer.on("/tap", HTTP_GET, handleTouchRequest);
   statusServer.on("/music", HTTP_GET, handleMusic);
   statusServer.on("/audio/tone", HTTP_GET, handleAudioTone);
   statusServer.on("/audio/chime", HTTP_GET, handleAudioChime);

@@ -4,9 +4,8 @@
 #include <string.h>
 
 // Regles d'alerte du radar. Sans dependance Arduino, donc testables sur PC.
-enum class AlertKind : uint8_t { None, Rare, Helicopter, Emergency };
+enum class AlertKind : uint8_t { None, Rare, Emergency };
 
-constexpr double kHelicopterAlertKm = 10;
 constexpr double kRareAlertKm = 50;
 
 inline bool rareType(const char* type) {
@@ -19,9 +18,9 @@ inline bool rareType(const char* type) {
 }
 
 // Les codes 7500, 7600 et 7700 valent partout sur le radar ; le reste seulement pres de la maison.
-inline AlertKind classifyAlert(const char* squawk, bool military, bool helicopter, const char* type, double homeKm) {
+// Un helicoptere n'alerte que s'il est militaire ou en urgence.
+inline AlertKind classifyAlert(const char* squawk, bool military, const char* type, double homeKm) {
   if (!strcmp(squawk, "7700") || !strcmp(squawk, "7600") || !strcmp(squawk, "7500")) return AlertKind::Emergency;
-  if (helicopter && homeKm <= kHelicopterAlertKm) return AlertKind::Helicopter;
   if ((military || rareType(type)) && homeKm <= kRareAlertKm) return AlertKind::Rare;
   return AlertKind::None;
 }
