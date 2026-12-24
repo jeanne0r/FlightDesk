@@ -129,6 +129,18 @@ GPIO44 (depuis le micro, J9 RXD).
 - `/status` contient `git` (commit compilé) pour vérifier quel firmware tourne.
 - `-DFLIGHTDESK_AUDIO=0` désactive l'audio et garde le port série.
 
+## Journal, plantages et retour arrière
+
+Pages du port 8081, sans mot de passe : à réserver au réseau local.
+
+- `/logs` : les derniers messages, et ceux d'avant le dernier redémarrage (perdus si le courant
+  est coupé).
+- `/crash` : le dernier plantage. `python3 tools/crash.py <ip>` le traduit en lignes de code,
+  grâce aux `firmware.elf` gardés dans `.pio/elf` à chaque envoi.
+- Un firmware reçu par OTA est confirmé après une minute avec l'écran, le Wi-Fi et l'OTA actifs.
+  S'il redémarre avant, l'ancien revient. **Ne pas couper le courant pendant cette minute.**
+  `/status` : `firmware_pending`, `firmware_slot`, `firmware_rejected`.
+
 ## Compilation et flash
 
 ```bash

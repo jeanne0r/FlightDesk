@@ -45,6 +45,9 @@
 #include "battery_level.h"
 #include "night_mode.h"
 #include "music.h"
+#include "remote_log.h"
+#include <esp_core_dump.h>
+#include <esp_ota_ops.h>
 
 namespace {
 
@@ -202,6 +205,9 @@ RTC_NOINIT_ATTR uint32_t rtcResetReason;
 int bootResetReason = 0;
 uint32_t previousUptimeS = 0;
 bool previousRestartPlanned = false;
+// Firmware reçu par OTA et pas encore confirmé : un redémarrage remet l'ancien.
+bool firmwarePending = false;
+bool firmwareRejected = false;
 constexpr uint32_t kNetworkMarker = 0x46444e57;
 
 enum class NetworkWork : uint32_t {
@@ -654,7 +660,7 @@ void initExio() {
 }
 
 void initTouch() {
-  Serial.println("[TOUCH] Init GT911");
+  Log.println("[TOUCH] Init GT911");
   pinMode(kGt911IntPin, OUTPUT);
   digitalWrite(kGt911IntPin, LOW);
   setExio(kExioTouchReset, false);
@@ -672,23 +678,23 @@ void initTouch() {
     gt911Ok = touchI2cReadAt(gt911Address, kGt911ProductIdReg, product, 4);
   }
   if (gt911Ok) {
-    Serial.printf("[TOUCH] GT911 address=0x%02X product=%c%c%c%c\n",
+    Log.printf("[TOUCH] GT911 address=0x%02X product=%c%c%c%c\n",
                   gt911Address, product[0], product[1], product[2], product[3]);
   } else {
-    Serial.println("[TOUCH] GT911 absent ou lecture KO");
+    Log.println("[TOUCH] GT911 absent ou lecture KO");
   }
 }
 
 void initImu() {
-  Serial.println("[IMU] Init QMI8658");
+  Log.println("[IMU] Init QMI8658");
   uint8_t who = 0;
   qmiOk = i2cRead8(kQmi8658Address, kQmi8658WhoAmI, &who, 1);
   if (!qmiOk) {
-    Serial.println("[IMU] QMI8658 absent ou lecture KO");
+    Log.println("[IMU] QMI8658 absent ou lecture KO");
     return;
   }
 
-  Serial.printf("[IMU] QMI8658 who=0x%02X\n", who);
+  Log.printf("[IMU] QMI8658 who=0x%02X\n", who);
   qmiOk &= i2cWrite8(kQmi8658Address, kQmi8658Ctrl1, 0x40);  // auto increment
   qmiOk &= i2cWrite8(kQmi8658Address, kQmi8658Ctrl2, 0x21);  // +/-4g, low ODR
   qmiOk &= i2cWrite8(kQmi8658Address, kQmi8658Ctrl3, 0x21);  // gyro configured
@@ -1154,7 +1160,7 @@ bool fetchTilePng(int z, int x, int y, int screenX, int screenY) {
     const int code = http.GET();
     lastMapTileHttpCode = code;
     if (code != HTTP_CODE_OK) {
-      Serial.printf("[MAP] Tile HTTP %d %s\n", code, url);
+      Log.printf("[MAP] Tile HTTP %d %s\n", code, url);
       http.end();
       return false;
     }
@@ -1186,7 +1192,7 @@ bool fetchTilePng(int z, int x, int y, int screenX, int screenY) {
     }
   }
   if (total < 64 || total >= tileBufferSize) {
-    Serial.printf("[MAP] Tile size KO z=%d x=%d y=%d bytes=%u\n", z, x, y, static_cast<unsigned>(total));
+    Log.printf("[MAP] Tile size KO z=%d x=%d y=%d bytes=%u\n", z, x, y, static_cast<unsigned>(total));
     return false;
   }
 
@@ -1194,13 +1200,13 @@ bool fetchTilePng(int z, int x, int y, int screenX, int screenY) {
   pngTileScreenY = screenY;
   networkStage = static_cast<uint32_t>(NetworkWork::MapDecode);
   if (png.openRAM(tileBuffer, total, pngDrawTile) != PNG_SUCCESS) {
-    Serial.printf("[MAP] PNG decode open KO z=%d x=%d y=%d bytes=%u\n", z, x, y, static_cast<unsigned>(total));
+    Log.printf("[MAP] PNG decode open KO z=%d x=%d y=%d bytes=%u\n", z, x, y, static_cast<unsigned>(total));
     return false;
   }
   const int decoded = png.decode(nullptr, 0);
   png.close();
   if (decoded != PNG_SUCCESS) {
-    Serial.printf("[MAP] PNG decode KO z=%d x=%d y=%d err=%d\n", z, x, y, decoded);
+    Log.printf("[MAP] PNG decode KO z=%d x=%d y=%d err=%d\n", z, x, y, decoded);
     return false;
   }
   return true;
@@ -1225,7 +1231,7 @@ void fetchMapTiles() {
   const int maxTileY = floor((topLeftY + kHeight) / 256.0);
   int ok = 0;
   int total = 0;
-  Serial.printf("[MAP] Fetch OSM z=%d center=%.5f,%.5f npa=%s\n", zoom, centerLat, centerLon, currentPostal);
+  Log.printf("[MAP] Fetch OSM z=%d center=%.5f,%.5f npa=%s\n", zoom, centerLat, centerLon, currentPostal);
   for (int ty = minTileY; ty <= maxTileY; ++ty) {
     for (int tx = minTileX; tx <= maxTileX; ++tx) {
       if (startedGeneration != mapGeneration || mapDragging) break;
@@ -1251,7 +1257,7 @@ void fetchMapTiles() {
   }
   mapDrawTarget = nullptr;
   mapFetchInProgress = false;
-  Serial.printf("[MAP] Tiles %d/%d ready=%d\n", ok, total, mapReady);
+  Log.printf("[MAP] Tiles %d/%d ready=%d\n", ok, total, mapReady);
 }
 
 double distanceKm(double lat1, double lon1, double lat2, double lon2) {
@@ -1505,7 +1511,7 @@ bool fetchTrafficPayload(int index, const char* url, size_t& payloadLength) {
   http.setUserAgent("FlightDesk/0.2 (https://github.com/jeanne0r/FlightDesk)");
   http.setTimeout(12000);
   if (!http.begin(client, url)) {
-    Serial.printf("[TRAFFIC] %s begin KO\n", provider);
+    Log.printf("[TRAFFIC] %s begin KO\n", provider);
     return false;
   }
   const char* headers[] = {"Retry-After"};
@@ -1522,7 +1528,7 @@ bool fetchTrafficPayload(int index, const char* url, size_t& payloadLength) {
         ? static_cast<uint32_t>(min(seconds, 86400UL)) * 1000 : 60000;
   }
   if (code != HTTP_CODE_OK) {
-    Serial.printf("[TRAFFIC] %s HTTP KO code=%d\n", provider, code);
+    Log.printf("[TRAFFIC] %s HTTP KO code=%d\n", provider, code);
     http.end();
     return false;
   }
@@ -1530,7 +1536,7 @@ bool fetchTrafficPayload(int index, const char* url, size_t& payloadLength) {
   const int received = http.writeToStream(&payload);
   http.end();
   if (received < 0 || static_cast<size_t>(received) != payload.length()) {
-    Serial.printf("[TRAFFIC] %s body KO code=%d bytes=%u\n", provider, received,
+    Log.printf("[TRAFFIC] %s body KO code=%d bytes=%u\n", provider, received,
                   static_cast<unsigned>(payload.length()));
     return false;
   }
@@ -1581,7 +1587,7 @@ TrafficResult fetchTraffic(const TrafficQuery& query) {
                                               DeserializationOption::Filter(filter));
   lastTrafficJsonOverflow = doc.overflowed();
   if (err || lastTrafficJsonOverflow) {
-    Serial.printf("[TRAFFIC] JSON KO %s overflow=%d bytes=%u\n", err.c_str(),
+    Log.printf("[TRAFFIC] JSON KO %s overflow=%d bytes=%u\n", err.c_str(),
                   lastTrafficJsonOverflow, static_cast<unsigned>(payloadLength));
     return {nullptr, 0};
   }
@@ -3265,7 +3271,7 @@ void drawBootCredit() {
 }
 
 bool initDisplay() {
-  Serial.println("[DISPLAY] Init officielle Waveshare ST7701S");
+  Log.println("[DISPLAY] Init officielle Waveshare ST7701S");
 
   initExio();
   lcdReset();
@@ -3279,7 +3285,7 @@ bool initDisplay() {
   busConfig.max_transfer_sz = 64;
   esp_err_t err = spi_bus_initialize(SPI2_HOST, &busConfig, SPI_DMA_CH_AUTO);
   if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
-    Serial.printf("[DISPLAY] SPI bus KO: %d\n", err);
+    Log.printf("[DISPLAY] SPI bus KO: %d\n", err);
     return false;
   }
 
@@ -3292,7 +3298,7 @@ bool initDisplay() {
   deviceConfig.queue_size = 1;
   err = spi_bus_add_device(SPI2_HOST, &deviceConfig, &lcdSpi);
   if (err != ESP_OK) {
-    Serial.printf("[DISPLAY] SPI device KO: %d\n", err);
+    Log.printf("[DISPLAY] SPI device KO: %d\n", err);
     return false;
   }
 
@@ -3329,7 +3335,7 @@ bool initDisplay() {
 
   err = esp_lcd_new_rgb_panel(&rgbConfig, &lcdPanel);
   if (err != ESP_OK) {
-    Serial.printf("[DISPLAY] RGB panel KO: %d\n", err);
+    Log.printf("[DISPLAY] RGB panel KO: %d\n", err);
     return false;
   }
   ESP_ERROR_CHECK(esp_lcd_panel_reset(lcdPanel));
@@ -3338,51 +3344,51 @@ bool initDisplay() {
   frame = static_cast<uint16_t*>(heap_caps_malloc(kWidth * kHeight * sizeof(uint16_t),
                                                  MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
   if (!frame) {
-    Serial.println("[DISPLAY] Framebuffer PSRAM KO");
+    Log.println("[DISPLAY] Framebuffer PSRAM KO");
     return false;
   }
   mapFrame = static_cast<uint16_t*>(heap_caps_malloc(kWidth * kHeight * sizeof(uint16_t),
                                                     MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
   if (!mapFrame) {
-    Serial.println("[DISPLAY] Map framebuffer PSRAM KO");
+    Log.println("[DISPLAY] Map framebuffer PSRAM KO");
     return false;
   }
   mapFetchFrame = static_cast<uint16_t*>(heap_caps_malloc(kWidth * kHeight * sizeof(uint16_t),
                                                          MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
   if (!mapFetchFrame) {
-    Serial.println("[DISPLAY] Map staging framebuffer PSRAM KO");
+    Log.println("[DISPLAY] Map staging framebuffer PSRAM KO");
     return false;
   }
   radarBaseFrame = static_cast<uint16_t*>(heap_caps_malloc(kWidth * kHeight * sizeof(uint16_t),
                                                           MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
   if (!radarBaseFrame) {
-    Serial.println("[DISPLAY] Radar base framebuffer PSRAM KO");
+    Log.println("[DISPLAY] Radar base framebuffer PSRAM KO");
     return false;
   }
   radarAngleBins = static_cast<uint8_t*>(heap_caps_malloc(kWidth * kHeight,
                                                          MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
   if (!radarAngleBins) {
-    Serial.println("[DISPLAY] Radar angle LUT PSRAM KO");
+    Log.println("[DISPLAY] Radar angle LUT PSRAM KO");
     return false;
   }
   buildRadarAngleBins();
   tileBufferSize = 220 * 1024;
   tileBuffer = static_cast<uint8_t*>(heap_caps_malloc(tileBufferSize, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
   if (!tileBuffer) {
-    Serial.println("[DISPLAY] Tile buffer PSRAM KO");
+    Log.println("[DISPLAY] Tile buffer PSRAM KO");
     return false;
   }
   jpegBufferSize = 256 * 1024;
   jpegBuffer = static_cast<uint8_t*>(heap_caps_malloc(jpegBufferSize, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
   if (!jpegBuffer) {
-    Serial.println("[DISPLAY] JPEG buffer PSRAM KO");
+    Log.println("[DISPLAY] JPEG buffer PSRAM KO");
     return false;
   }
   constexpr size_t photoBytes = kPhotoZoomW * kPhotoZoomH * sizeof(uint16_t);
   selectedPhotoFrame = static_cast<uint16_t*>(heap_caps_malloc(photoBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
   stagingPhotoFrame = static_cast<uint16_t*>(heap_caps_malloc(photoBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
   if (!selectedPhotoFrame || !stagingPhotoFrame) {
-    Serial.println("[DISPLAY] Photo framebuffer PSRAM KO");
+    Log.println("[DISPLAY] Photo framebuffer PSRAM KO");
     return false;
   }
   clearSelectedPhoto();
@@ -3390,16 +3396,16 @@ bool initDisplay() {
 
   initBacklight();
   drawRadarFrame();
-  Serial.println("[DISPLAY] OK stable radar frame");
+  Log.println("[DISPLAY] OK stable radar frame");
   return true;
 }
 
 void printHeader() {
-  Serial.println();
-  Serial.println("========================================");
-  Serial.println(kBuildName);
-  Serial.println("Source LCD: demo officiel Waveshare 2.8C");
-  Serial.println("========================================");
+  Log.println();
+  Log.println("========================================");
+  Log.println(kBuildName);
+  Log.println("Source LCD: demo officiel Waveshare 2.8C");
+  Log.println("========================================");
 }
 
 void loadWifiSettings() {
@@ -3570,7 +3576,7 @@ void testGeminiConnection() {
     copyFrenchForScreen(geminiStatus, sizeof(geminiStatus), "SERVICE INDISPONIBLE");
   }
   http.end();
-  Serial.printf("[GEMINI] test HTTP=%d tls=%d status=%s\n", code, geminiTlsOk, geminiStatus);
+  Log.printf("[GEMINI] test HTTP=%d tls=%d status=%s\n", code, geminiTlsOk, geminiStatus);
 }
 
 void requestGeminiTest() {
@@ -3988,7 +3994,7 @@ void fetchAircraftAnecdote(const AnecdoteRequest& plane) {
     copyFrenchForScreen(anecdoteStatus, sizeof(anecdoteStatus), "GEMINI INDISPONIBLE");
   }
   http.end();
-  Serial.printf("[GEMINI] anecdote HTTP=%d status=%s\n", code, anecdoteStatus);
+  Log.printf("[GEMINI] anecdote HTTP=%d status=%s\n", code, anecdoteStatus);
 }
 
 void requestJoke() {
@@ -4162,12 +4168,12 @@ void fetchJoke() {
     http.end();
     break;
   }
-  Serial.printf("[GEMINI] gag HTTP=%d status=%s history=%d\n", lastJokeHttpCode, jokeStatus, jokeHistoryCount);
+  Log.printf("[GEMINI] gag HTTP=%d status=%s history=%d\n", lastJokeHttpCode, jokeStatus, jokeHistoryCount);
 }
 
 void saveLocationSettings() {
   if (!prefs.begin("flightdesk", false)) {
-    Serial.println("[LOC] NVS ecriture KO");
+    Log.println("[LOC] NVS ecriture KO");
     return;
   }
   prefs.putString("npa", currentPostal);
@@ -4181,7 +4187,7 @@ void saveLocationSettings() {
 
 void loadLocationSettings() {
   if (!prefs.begin("flightdesk", true)) {
-    Serial.println("[LOC] NVS lecture KO");
+    Log.println("[LOC] NVS lecture KO");
     return;
   }
   const String npa = prefs.getString("npa", "1188");
@@ -4411,6 +4417,9 @@ void handleStatus() {
     doc["selected"]["enriched"] = p.enriched;
   }
   doc["git"] = FLIGHTDESK_GIT_REV;
+  doc["firmware_pending"] = firmwarePending;
+  doc["firmware_slot"] = esp_ota_get_running_partition()->label;
+  doc["firmware_rejected"] = firmwareRejected;
   doc["uptime_s"] = millis() / 1000;
   doc["reset_reason"] = bootResetReason;
   doc["reset_reason_hw"] = static_cast<int>(rtc_get_reset_reason(0));
@@ -4445,6 +4454,48 @@ void handleStatus() {
   JsonObject audioStatus = doc["audio"].to<JsonObject>();
   audioFillStatus(audioStatus);
   audioStatus["wiring_confirmed"] = audioWiringConfirmed();
+  String body;
+  serializeJson(doc, body);
+  statusServer.send(200, "application/json", body);
+}
+
+// ---- Diagnostic à distance (port 8081) ----
+void handleLogs() {
+  String text = "=== Depuis le demarrage (" FLIGHTDESK_GIT_REV ", cause ";
+  text += bootResetReason;
+  text += ") ===\n";
+  text += Log.current();
+  text += "\n=== Avant le dernier redemarrage ===\n";
+  text += *Log.previous() ? Log.previous() : "rien (courant coupe)\n";
+  statusServer.send(200, "text/plain; charset=utf-8", text);
+}
+
+// Dernier plantage gardé en flash. tools/crash.py le traduit en lignes de code.
+void handleCrash() {
+  JsonDocument doc;
+  std::unique_ptr<esp_core_dump_summary_t> crash(new (std::nothrow) esp_core_dump_summary_t());
+  const esp_err_t err = crash ? esp_core_dump_get_summary(crash.get()) : ESP_ERR_NO_MEM;
+  doc["found"] = err == ESP_OK;
+  doc["err"] = err;
+  char running[65] = "";
+  esp_ota_get_app_elf_sha256(running, sizeof(running));
+  doc["running_sha"] = running;
+  if (err == ESP_OK) {
+    char sha[APP_ELF_SHA256_SZ + 1] = "";
+    memcpy(sha, crash->app_elf_sha256, APP_ELF_SHA256_SZ);
+    char task[sizeof(crash->exc_task) + 1] = "";
+    memcpy(task, crash->exc_task, sizeof(crash->exc_task));
+    doc["crash_sha"] = String(sha);
+    doc["task"] = String(task);
+    doc["cause"] = crash->ex_info.exc_cause;
+    doc["address"] = String(crash->ex_info.exc_vaddr, HEX);
+    doc["pc"] = String(crash->exc_pc, HEX);
+    doc["corrupted"] = crash->exc_bt_info.corrupted;
+    JsonArray trace = doc["backtrace"].to<JsonArray>();
+    for (uint32_t i = 0; i < crash->exc_bt_info.depth && i < 16; ++i) {
+      trace.add(String(crash->exc_bt_info.bt[i], HEX));
+    }
+  }
   String body;
   serializeJson(doc, body);
   statusServer.send(200, "application/json", body);
@@ -4673,7 +4724,7 @@ void startWifiPortal() {
   setupServer.begin();
   if (setupApStarted) setupDns.start(53, "*", WiFi.softAPIP());
   setupPortalActive = true;
-  Serial.printf("[WIFI] Portail actif: FlightDesk-Setup http://%s\n",
+  Log.printf("[WIFI] Portail actif: FlightDesk-Setup http://%s\n",
                 WiFi.softAPIP().toString().c_str());
 }
 
@@ -4739,7 +4790,7 @@ void connectWifi() {
   const char* ssid = activeWifiSsid();
   const char* password = activeWifiPassword();
   if (strlen(ssid) == 0) {
-    Serial.println("[WIFI] Aucun SSID configure; portail setup actif");
+    Log.println("[WIFI] Aucun SSID configure; portail setup actif");
     startWifiPortal();
     return;
   }
@@ -4748,7 +4799,7 @@ void connectWifi() {
   WiFi.setSleep(false);
   WiFi.begin(ssid, password);
 
-  Serial.printf("[WIFI] Connexion a %s", ssid);
+  Log.printf("[WIFI] Connexion a %s", ssid);
   const uint32_t started = millis();
   bool retried = false;
   while (WiFi.status() != WL_CONNECTED && millis() - started < 20000) {
@@ -4759,16 +4810,16 @@ void connectWifi() {
       WiFi.begin(ssid, password);
     }
     delay(250);
-    Serial.print(".");
+    Log.print(".");
   }
-  Serial.println();
+  Log.println();
 
   if (WiFi.status() == WL_CONNECTED) {
-    Serial.printf("[WIFI] OK IP=%s RSSI=%d dBm\n",
+    Log.printf("[WIFI] OK IP=%s RSSI=%d dBm\n",
                   WiFi.localIP().toString().c_str(),
                   WiFi.RSSI());
   } else {
-    Serial.printf("[WIFI] KO status=%d\n", WiFi.status());
+    Log.printf("[WIFI] KO status=%d\n", WiFi.status());
     startWifiPortal();
   }
 }
@@ -4777,7 +4828,7 @@ void initOta() {
   if (otaStarted || WiFi.status() != WL_CONNECTED) return;
   ArduinoOTA.setHostname("flightdesk-waveshare-28c");
   ArduinoOTA.onStart([]() {
-    Serial.println("[OTA] Start");
+    Log.println("[OTA] Start");
     Preferences audioPrefs;
     if (audioPrefs.begin("audio", false)) {
       audioPrefs.putUChar("bootfail", 0);
@@ -4785,14 +4836,14 @@ void initOta() {
     }
   });
   ArduinoOTA.onEnd([]() {
-    Serial.println("[OTA] End");
+    Log.println("[OTA] End");
     delay(100);  // laisse partir la confirmation vers l'ordinateur
     restartBoard();
   });
-  ArduinoOTA.onError([](ota_error_t error) { Serial.printf("[OTA] Error %u\n", error); });
+  ArduinoOTA.onError([](ota_error_t error) { Log.printf("[OTA] Error %u\n", error); });
   ArduinoOTA.begin();
   otaStarted = true;
-  Serial.println("[OTA] Actif: flightdesk-waveshare-28c.local");
+  Log.println("[OTA] Actif: flightdesk-waveshare-28c.local");
 }
 
 const char* knownI2cDevice(uint8_t address) {
@@ -4812,7 +4863,7 @@ const char* knownI2cDevice(uint8_t address) {
 }
 
 void scanI2c() {
-  Serial.println("[I2C] Scan GPIO7=SCL GPIO15=SDA");
+  Log.println("[I2C] Scan GPIO7=SCL GPIO15=SDA");
   uint8_t count = 0;
 
   for (uint8_t address = 1; address < 127; ++address) {
@@ -4820,13 +4871,13 @@ void scanI2c() {
     const uint8_t error = Wire.endTransmission();
     if (error == 0) {
       const char* label = knownI2cDevice(address);
-      Serial.printf("  - 0x%02X%s%s\n", address, strlen(label) ? "  " : "", label);
+      Log.printf("  - 0x%02X%s%s\n", address, strlen(label) ? "  " : "", label);
       ++count;
     }
   }
 
   if (count == 0) {
-    Serial.println("  Aucun peripherique detecte");
+    Log.println("  Aucun peripherique detecte");
   }
 }
 
@@ -4878,7 +4929,7 @@ void setRadarRange(int rangeKm) {
     prefs.end();
   }
   invalidateLiveData();
-  Serial.printf("[RADAR] Rayon %d km\n", radarRangeKm);
+  Log.printf("[RADAR] Rayon %d km\n", radarRangeKm);
 }
 
 void recenterMap() {
@@ -4953,7 +5004,7 @@ void applyPostalCode(const char* code, double lat, double lon) {
   radarLon = lon;
   invalidateLiveData();
   saveLocationSettings();
-  Serial.printf("[LOC] NPA %s %.5f,%.5f\n", currentPostal, radarLat, radarLon);
+  Log.printf("[LOC] NPA %s %.5f,%.5f\n", currentPostal, radarLat, radarLon);
 }
 
 void shiftMapFrame(int dx, int dy) {
@@ -5268,7 +5319,7 @@ void handleTap(uint16_t x, uint16_t y) {
   lastTouchX = x;
   lastTouchY = y;
   touchMarkerUntilMs = millis() + 900;
-  Serial.printf("[TOUCH] tap x=%u y=%u menu=%d selected=%d\n", x, y, menuOpen, selectedPlane);
+  Log.printf("[TOUCH] tap x=%u y=%u menu=%d selected=%d\n", x, y, menuOpen, selectedPlane);
 
   if (appView != AppView::Radar) {
     if (appView == AppView::Joke && inRect(x, y, 88, 124, 308, 40)) {
@@ -5584,7 +5635,7 @@ void pollTouch() {
       lastMapFetchMs = 0;
       lastTrafficFetchMs = 0;
       updateLivePlanePositions();
-      Serial.printf("[MAP] Centre manuel %.5f,%.5f\n", radarLat, radarLon);
+      Log.printf("[MAP] Centre manuel %.5f,%.5f\n", radarLat, radarLon);
     } else if (!textDragging) {
       handleTap(touchStartX, touchStartY);
     }
@@ -5960,6 +6011,20 @@ void ensureFullReset() {
   rtcResetMarker = 0;
 }
 
+// Le coeur Arduino confirmerait le firmware avant setup() : on le fait nous-mêmes plus tard.
+extern "C" bool verifyRollbackLater() { return true; }
+
+// Confirme le nouveau firmware s'il a tenu une minute avec l'écran, le Wi-Fi et l'OTA,
+// donc après le démarrage de l'audio. Avant cela, tout redémarrage remet l'ancien.
+void serviceFirmwareCheck(uint32_t now) {
+  if (!firmwarePending || now - bootMs < 60000 || !lcdPanel || !otaStarted ||
+      WiFi.status() != WL_CONNECTED) return;
+  if (esp_ota_mark_app_valid_cancel_rollback() == ESP_OK) {
+    firmwarePending = false;
+    Log.println("[OTA] Firmware confirme");
+  }
+}
+
 void setup() {
   ensureFullReset();
   if (networkMarker == kNetworkMarker) {
@@ -5973,9 +6038,16 @@ void setup() {
   networkStage = 0;
   networkMutex = xSemaphoreCreateMutex();
   Serial.begin(115200);
+  Log.begin();
   delay(2500);
 
   printHeader();
+  esp_ota_img_states_t imageState;
+  firmwarePending = esp_ota_get_state_partition(esp_ota_get_running_partition(), &imageState) == ESP_OK &&
+                    imageState == ESP_OTA_IMG_PENDING_VERIFY;
+  firmwareRejected = esp_ota_get_last_invalid_partition() != nullptr;
+  if (firmwarePending) Log.println("[OTA] Nouveau firmware a confirmer");
+  if (firmwareRejected) Log.println("[OTA] Un firmware precedent a ete refuse");
   Wire.begin(kI2cSda, kI2cScl, 400000);
   scanI2c();
   initDisplay();
@@ -5986,9 +6058,9 @@ void setup() {
   trafficPayloadBuffer = static_cast<char*>(heap_caps_malloc(kTrafficPayloadCapacity + 1,
                                                              MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
   if (!livePlanes || !fetchedPlanes) {
-    Serial.println("[TRAFFIC] PSRAM plane buffers KO");
+    Log.println("[TRAFFIC] PSRAM plane buffers KO");
   }
-  if (!trafficPayloadBuffer) Serial.println("[TRAFFIC] PSRAM payload buffer KO");
+  if (!trafficPayloadBuffer) Log.println("[TRAFFIC] PSRAM payload buffer KO");
   // RGB DMA reads PSRAM continuously. Avoid flash filesystem operations
   // while the display is active after crashes during map tile access.
   tileCacheReady = false;
@@ -6003,6 +6075,8 @@ void setup() {
   statusServer.on("/status", HTTP_GET, handleStatus);
   statusServer.on("/audio", HTTP_GET, handleAudioPage);
   statusServer.on("/mots", handleWords);
+  statusServer.on("/logs", HTTP_GET, handleLogs);
+  statusServer.on("/crash", HTTP_GET, handleCrash);
   statusServer.on("/music", HTTP_GET, handleMusic);
   statusServer.on("/audio/tone", HTTP_GET, handleAudioTone);
   statusServer.on("/audio/chime", HTTP_GET, handleAudioChime);
@@ -6056,7 +6130,7 @@ void serviceAudioStart(uint32_t now) {
   if (!audioStartDone && now - bootMs >= kAudioStartDelayMs) {
     audioStartDone = true;
     if (!audioWiringConfirmed()) {
-      Serial.println("[AUDIO] Desactive : cablage TXD/RXD a confirmer sur /audio");
+      Log.println("[AUDIO] Desactive : cablage TXD/RXD a confirmer sur /audio");
       return;
     }
     Preferences audioPrefs;
@@ -6067,7 +6141,7 @@ void serviceAudioStart(uint32_t now) {
       audioPrefs.end();
     }
     if (fails >= kAudioMaxBootFails) {
-      Serial.println("[AUDIO] Saute apres 3 echecs consecutifs");
+      Log.println("[AUDIO] Saute apres 3 echecs consecutifs");
       return;
     }
     // TXD porte les données de l’ampli et RXD celles du micro.
@@ -6103,6 +6177,7 @@ void loop() {
   rtcUptimeS = now / 1000;
   statusServer.handleClient();
   serviceAudioStart(now);
+  serviceFirmwareCheck(now);
 
   if (WiFi.status() == WL_CONNECTED) {
     initOta();

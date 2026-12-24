@@ -1,6 +1,7 @@
 #include "audio_io.h"
 #include "voice_level.h"
 #include "speech_detector.h"
+#include "remote_log.h"
 
 #include <math.h>
 #include <atomic>
@@ -563,7 +564,7 @@ bool audioBegin() {
   }
 
   // GPIO43/44 = UART0 : on libère les lignes pour l'ampli et le micro.
-  Serial.println("[AUDIO] Demarrage I2S, le port serie se ferme (GPIO43 ampli, GPIO44 micro).");
+  Log.println("[AUDIO] Demarrage I2S, le port serie se ferme (GPIO43 ampli, GPIO44 micro).");
   Serial.flush();
   Serial.end();
 
