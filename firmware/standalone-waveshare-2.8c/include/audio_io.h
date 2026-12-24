@@ -68,3 +68,13 @@ void audioSpeechEnd();
 bool audioSpeechPlay();
 bool audioSpeechPlaying();
 void audioCancelVoice();
+// Musique : tampon circulaire (taille puissance de 2) rempli par music.cpp. Les compteurs
+// d'echantillons ne reviennent jamais a zero, Flush saute ce qui n'est pas encore joue.
+bool audioMusicStart(const int16_t* ring, size_t capacity);
+void audioMusicWritten(uint32_t total);
+uint32_t audioMusicPlayed();
+uint32_t audioMusicBuffered();
+uint32_t audioMusicFlush();
+uint32_t audioMusicStalls();
+bool audioMusicPlaying();
+void audioMusicStop();

@@ -57,6 +57,15 @@ les téléchargements et ralentit le Wi-Fi et le processeur. Le premier toucher 
 sans rien sélectionner. La carte reste sous tension : ce n’est pas un arrêt complet.
 Commande de test : `/display/sleep?on=1` ou `on=0`.
 
+**MUSIQUE** joue en ligne des extraits de 30 s de Brassaranka (Deezer) ou quatre webradios de
+Blasmusik (laut.fm), avec le titre en cours. La musique continue sur le radar, s’arrête quand
+l’IA ou la voix parle, et l’écran reste allumé pendant la lecture. Décodeur : minimp3
+(domaine public, `include/minimp3.h`), adapté en mono. Commande à distance :
+`/music?do=radio|brassaranka|next|prev|stop`.
+
+**Prononciation** : la page `http://<ip>:8081/mots` contient une ligne par mot, par exemple
+`Payerne = Payairne`, et permet d’écouter une phrase d’essai. Seule la voix s’en sert.
+
 **Batterie** : le pourcentage s’affiche en bas du radar avec la barre, tout le temps sous
 15 %, et dans **RÉGL → INFO** avec la tension (GPIO4). C’est une estimation : elle est trop
 haute pendant la charge.

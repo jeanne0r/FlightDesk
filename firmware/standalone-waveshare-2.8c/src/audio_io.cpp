@@ -20,7 +20,7 @@ constexpr i2s_port_t kPort = I2S_NUM_0;
 constexpr size_t kBlockFrames = 256;                     // trames stéréo par bloc
 constexpr size_t kRecordCapacity = kAudioSampleRate * 12;  // plus longue question
 
-enum class Job : uint8_t { None, Tone, Chime, Echo, Level, Question, Speech, Loopback, Lines };
+enum class Job : uint8_t { None, Tone, Chime, Echo, Level, Question, Speech, Loopback, Lines, Music };
 enum class State : uint8_t { Off, Idle, Playing, Recording, Measuring, Error };
 
 std::atomic<Job> pendingJob{Job::None};
@@ -125,11 +125,17 @@ void checkClockLines() {
 }
 
 // Écrit un bloc de trames mono (même échantillon sur les deux canaux).
+const int16_t* musicRing = nullptr;
+size_t musicCapacity = 0;
+std::atomic<uint32_t> musicWritten{0}, musicPlayed{0}, musicStalls{0};
+std::atomic<bool> musicStopping{false}, musicFlush{false}, musicChime{false};
+
 bool writeMono(const int16_t* samples, size_t count, float gain) {
   const float volume = (volumePercent / 100.0f) * gain;
   size_t offset = 0;
   while (offset < count) {
     if (pendingJob == Job::Speech && cancelVoice.load()) return false;
+    if (pendingJob == Job::Music && musicStopping.load()) return false;
     const size_t frames = min(kBlockFrames, count - offset);
     for (size_t i = 0; i < frames; ++i) {
       float v = samples[offset + i] * volume;
@@ -405,6 +411,41 @@ void playSpeechStream() {
   writeSilence(100);
 }
 
+void playMusic() {
+  while (!musicStopping.load()) {
+    if (musicFlush.load()) {
+      musicPlayed = musicWritten.load();
+      musicFlush = false;
+    }
+    if (musicChime.exchange(false)) {  // une alerte passe par-dessus la musique
+      playTone(988, 110);
+      playTone(1319, 160);
+      writeSilence(120);
+    }
+    const uint32_t played = musicPlayed.load();
+    const uint32_t available = musicWritten.load() - played;
+    if (!available) {
+      ++musicStalls;  // compte aussi le passage d'un morceau au suivant
+      while (!musicStopping.load() && !musicFlush.load() && !musicChime.load() &&
+             musicWritten.load() - musicPlayed.load() < kSpeechRebuffer) {
+        vTaskDelay(pdMS_TO_TICKS(10));
+        // Fin d'un morceau plus court que la reserve : on joue ce qui reste.
+        static uint32_t last = 0, since = 0;
+        const uint32_t now = musicWritten.load();
+        if (now != last) { last = now; since = millis(); }
+        if (now != musicPlayed.load() && millis() - since > 300) break;
+      }
+      continue;
+    }
+    const size_t offset = played & (musicCapacity - 1);
+    const size_t count = min<size_t>(min<size_t>(kBlockFrames, available), musicCapacity - offset);
+    if (!writeMono(musicRing + offset, count, 1.0f)) break;
+    musicPlayed = played + count;
+  }
+  musicFlush = false;
+  writeSilence(60);
+}
+
 void audioTask(void*) {
   for (;;) {
     const Job job = pendingJob;
@@ -465,6 +506,10 @@ void audioTask(void*) {
       case Job::Speech:
         state = State::Playing;
         playSpeechStream();
+        break;
+      case Job::Music:
+        state = State::Playing;
+        playMusic();
         break;
       case Job::Level:
         state = State::Measuring;
@@ -572,7 +617,11 @@ bool audioRequestTone(uint16_t frequencyHz, uint16_t durationMs) {
   return request(Job::Tone, constrain(frequencyHz, 100, 6000), constrain(durationMs, 20, 3000));
 }
 
-bool audioRequestChime() { return request(Job::Chime, 0, 0); }
+bool audioRequestChime() {
+  if (pendingJob != Job::Music) return request(Job::Chime, 0, 0);
+  musicChime = true;
+  return true;
+}
 
 bool audioRequestEcho(uint32_t recordMs) {
   return request(Job::Echo, 0, constrain(recordMs, 500UL, kAudioMaxRecordMs));
@@ -660,6 +709,28 @@ void audioSpeechWritten(size_t samples) { speechWritten = samples; }
 void audioSpeechEnd() { speechDone = true; }
 bool audioSpeechPlay() { return request(Job::Speech, 0, 0); }
 bool audioSpeechPlaying() { return pendingJob == Job::Speech; }
+
+bool audioMusicStart(const int16_t* ring, size_t capacity) {
+  if (!ready || audioBusy()) return false;
+  musicRing = ring;
+  musicCapacity = capacity;
+  musicStopping = musicChime = false;
+  return request(Job::Music, 0, 0);
+}
+void audioMusicWritten(uint32_t total) { musicWritten = total; }
+uint32_t audioMusicPlayed() { return musicPlayed; }
+uint32_t audioMusicBuffered() { return musicWritten - musicPlayed; }
+uint32_t audioMusicFlush() {
+  if (audioMusicPlaying()) {
+    musicFlush = true;
+    for (int i = 0; i < 100 && musicFlush.load() && audioMusicPlaying(); ++i) vTaskDelay(pdMS_TO_TICKS(5));
+  }
+  if (!audioMusicPlaying()) musicPlayed = musicWritten.load();
+  return musicWritten;
+}
+uint32_t audioMusicStalls() { return musicStalls; }
+bool audioMusicPlaying() { return pendingJob == Job::Music; }
+void audioMusicStop() { musicStopping = true; }
 
 void audioCancelVoice() {
   cancelVoice = true;

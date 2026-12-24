@@ -44,6 +44,7 @@
 #include "alert_rules.h"
 #include "battery_level.h"
 #include "night_mode.h"
+#include "music.h"
 
 namespace {
 
@@ -509,7 +510,8 @@ enum class AppView : uint8_t {
   Settings,
   Assistant,
   Joke,
-  Weather
+  Weather,
+  Music
 };
 
 AppView appView = AppView::Radar;
@@ -554,7 +556,10 @@ void cancelVoice() {
 
 void toggleSpeech(const String& text) {
   if (speechBusy()) { cancelVoice(); return; }
-  if (audioReady() && storedGeminiKey[0] && text.length() && !capturing) pendingSpeech = text;
+  if (audioReady() && storedGeminiKey[0] && text.length() && !capturing) {
+    musicStop();
+    pendingSpeech = text;
+  }
 }
 
 void startVoiceQuestion(bool resuming);
@@ -1765,7 +1770,7 @@ void checkAlerts() {
   strlcpy(alertHex, p.hex, sizeof(alertHex));
   alertStartedMs = now;
   alertMemory.remember(p.hex, bestKind, now);
-  if (alertSoundAllowed() && audioReady() && !audioBusy()) audioRequestChime();
+  if (alertSoundAllowed() && audioReady() && (musicActive() || !audioBusy())) audioRequestChime();
 }
 
 int alertPlane() {
@@ -2685,6 +2690,32 @@ void drawMenuPanel(uint16_t green, uint16_t text, uint16_t panel) {
     return;
   }
 
+  if (appView == AppView::Music) {
+    drawPanelFrame("MUSIQUE");
+    const MusicInfo info = musicInfo();
+    const uint16_t orange = rgb565(255, 166, 55);
+    const bool radio = info.source == MusicSource::Radio;
+    drawButton(leftX, 130, halfW, 37, "BRASSARANKA", info.active && !radio ? orange : green, text);
+    drawButton(rightX, 130, halfW, 37, "RADIO", info.active && radio ? orange : green, text);
+    if (info.detail[0]) {
+      drawTextCentered(240, 178, info.detail, green, 1);
+      drawWrappedText(88, 199, 304, 2, info.title[0] ? info.title : "...", text, 0);
+    } else {
+      drawTextCentered(240, 199, "Choisis ta musique", text, 1);
+    }
+    drawTextCentered(240, 238, audioReady() ? info.status : "AUDIO INDISPONIBLE", info.active ? orange : text, 1);
+    drawButton(88, 256, 96, 37, "PRÉCÉD.", green, text);
+    drawButton(192, 256, 96, 37, info.active ? "STOP" : "LECTURE", info.active ? orange : green, text);
+    drawButton(296, 256, 96, 37, "SUIVANT", green, text);
+    drawButton(88, 298, 62, 37, "-", green, text);
+    drawButton(330, 298, 62, 37, "+", green, text);
+    char level[32];
+    snprintf(level, sizeof(level), "VOLUME%s %u %%", nightActive ? " NUIT" : "", volume.current(nightActive));
+    drawTextCentered(240, 311, level, text, 1);
+    drawButton(166, bottomY, halfW, bottomH, "RETOUR", green, text);
+    return;
+  }
+
   drawPanelFrame("ASSISTANT IA");
   const bool heard = capturing && audioSpeechHeard();
   const bool thinking = assistantBusy() && !capturing;
@@ -2830,13 +2861,13 @@ void drawAlert(uint16_t text) {
 }
 
 void drawScreenNav(uint16_t green, uint16_t text, uint16_t panel) {
-  const char* labels[] = {"HOME", "RÉGL", "IA", "GAG", "MÉTÉO"};
-  constexpr int width = 68;
+  const char* labels[] = {"HOME", "RÉGL", "IA", "GAG", "MÉTÉO", "MUSIQUE"};
+  constexpr int width = 58;
   constexpr int height = 32;
   constexpr int gap = 4;
-  constexpr int startX = 62;
+  constexpr int startX = 56;
   constexpr int y = 356;
-  for (int i = 0; i < 5; ++i) {
+  for (int i = 0; i < 6; ++i) {
     const int x = startX + i * (width + gap);
     const bool active = static_cast<int>(appView) == i;
     blendRoundRect(x, y, width, height, 12, active ? rgb565(4, 28, 18) : rgb565(1, 10, 10), active ? 232 : 210);
@@ -3287,6 +3318,7 @@ void serviceNight(uint32_t now) {
 // processeur ralentissent. Rien n'est redemarre, donc le reveil au toucher est immediat.
 void enterSleep() {
   if (sleeping) return;
+  musicStop();
   sleeping = true;
   applyBacklight();
   WiFi.setSleep(true);
@@ -3717,6 +3749,28 @@ void replaceSpeechWords(String &text, String &lower, const String &phrase, const
   }
 }
 
+// Une ligne par mot : « mot = comme on le dit ». Seule la voix s'en sert, pas l'ecran.
+String pronunciations;
+
+String applyPronunciations(String text) {
+  String lower = text;
+  lower.toLowerCase();
+  for (int start = 0; start < static_cast<int>(pronunciations.length());) {
+    int end = pronunciations.indexOf('\n', start);
+    if (end < 0) end = pronunciations.length();
+    const String line = pronunciations.substring(start, end);
+    start = end + 1;
+    const int equal = line.indexOf('=');
+    if (equal < 1) continue;
+    String word = line.substring(0, equal), spoken = line.substring(equal + 1);
+    word.trim();
+    spoken.trim();
+    word.toLowerCase();
+    if (word.length() && spoken.length()) replaceSpeechWords(text, lower, word, spoken);
+  }
+  return text;
+}
+
 String localizeVaudNumbers(String text) {
   text.replace("‑", "-");
   text.replace(" ", " ");
@@ -3820,6 +3874,7 @@ void fetchSpeech() {
   String style = "Parle en français de France, avec une articulation claire et naturelle. "
                  "Marque une brève pause entre les phrases, sans ralentir le débit.";
   if (vaudNumbers.load()) style += " Prononce les nombres vaudois tels qu’ils sont écrits.";
+  style += " Lis aussi les prénoms et les noms à la française : la lettre « u » se dit comme dans « lune », jamais « ou ».";
   delivery["style"] = style;
   request["response_format"]["type"] = "audio";
   request["response_format"]["mime_type"] = "audio/l16";
@@ -4325,6 +4380,7 @@ void loadLocationSettings() {
   setScreenRotation(prefs.getUShort("rotation", 0), false);
   jokeMode.store(min<int>(prefs.getUChar("joke_mode", prefs.getBool("trash_jokes", false) ? 2 : 0), 3));
   vaudNumbers.store(prefs.getBool("vaud_numbers", true));
+  pronunciations = prefs.getString("words", "");
   autoSleep.store(prefs.getBool("auto_sleep", true));
   alertMode.store(min<int>(prefs.getUChar("alert_mode", 2), 2));
   copyClean(ownerName, sizeof(ownerName), prefs.getString("owner", "").c_str(), "");
@@ -4578,6 +4634,7 @@ void handleStatus() {
   doc["heap_largest"] = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
   doc["psram_free"] = heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
   doc["speech_active"] = speechBusy();
+  musicFillStatus(doc["music"].to<JsonObject>());
   doc["recording"] = capturing;
   doc["conversation"] = conversation;
   doc["traffic_age_s"] = trafficLive ? int((millis() - snapshotMs) / 1000) : -1;
@@ -4685,6 +4742,62 @@ void handleAudioDrive() {
 }
 
 // Phrase fixe : verifie toute la chaine TTS et les nombres vaudois.
+void handleWords() {
+  String notice;
+  if (statusServer.method() == HTTP_POST) {
+    if (statusServer.hasArg("mots")) {
+      String words = statusServer.arg("mots");
+      words.replace("\r", "");
+      if (words.length() > 1500) notice = "Liste trop longue, rien n'est enregistré.";
+      else {
+        pronunciations = words;
+        if (prefs.begin("flightdesk", false)) {
+          prefs.putString("words", words);
+          prefs.end();
+        }
+        notice = "Enregistré.";
+      }
+    }
+    const String sample = statusServer.arg("phrase");
+    if (statusServer.hasArg("dire") && sample.length() && sample.length() <= 200) {
+      const bool free = audioReady() && storedGeminiKey[0] && !speechBusy() && !assistantBusy() && !capturing;
+      if (free) toggleSpeech(sample);
+      notice += free ? " Écoute la carte..." : " La carte est occupée, réessaie.";
+    }
+  }
+  String html = F("<!doctype html><html lang='fr'><meta charset='utf-8'>"
+                  "<meta name='viewport' content='width=device-width,initial-scale=1'><title>FlightDesk mots</title><style>"
+                  "body{font-family:sans-serif;background:#031009;color:#d8ffe0;padding:18px;max-width:480px;margin:auto}"
+                  "textarea,input{width:100%;box-sizing:border-box;font-size:18px;padding:10px;border-radius:10px}"
+                  "button{width:100%;margin:8px 0;padding:14px;border:0;border-radius:12px;background:#58f07b;"
+                  "color:#031009;font-size:18px;font-weight:800}</style><h2>Prononciation</h2>"
+                  "<p>Une ligne par mot : le mot, =, puis comment le dire.<br>Exemple : Payerne = Payairne</p>"
+                  "<form method=post><textarea name=mots rows=8>");
+  html += htmlEscape(pronunciations.c_str());
+  html += F("</textarea><button>Enregistrer</button><p>Phrase d'essai</p><input name=phrase maxlength=100 value=\"");
+  const String sample = statusServer.hasArg("phrase") ? statusServer.arg("phrase") : String("Salut ") + ownerName + ", ça va ?";
+  html += htmlEscape(sample.c_str());
+  html += F("\"><button name=dire value=1>Enregistrer et écouter</button></form><p>");
+  html += notice;
+  html += F("</p></html>");
+  statusServer.send(200, "text/html; charset=utf-8", html);
+}
+
+// Commande a distance, pour les essais : /music?do=radio|brassaranka|next|prev|stop
+void handleMusic() {
+  const String action = statusServer.arg("do");
+  if (action == "radio") musicPlay(MusicSource::Radio);
+  else if (action == "brassaranka") musicPlay(MusicSource::Brassaranka);
+  else if (action == "next") musicSkip(1);
+  else if (action == "prev") musicSkip(-1);
+  else if (action == "stop") musicStop();
+  JsonDocument doc;
+  musicFillStatus(doc.to<JsonObject>());
+  String body;
+  serializeJson(doc, body);
+  statusServer.send(200, "application/json", body);
+}
+
 void handleAudioVoice() {
   const bool accepted = audioReady() && storedGeminiKey[0] && !speechBusy() && !audioBusy() && !assistantBusy();
   if (accepted) toggleSpeech("Bonjour, ici FlightDesk. Altitude 1790 mètres, vitesse 285 km/h, cap 94.");
@@ -4936,7 +5049,7 @@ bool inRadarCircle(uint16_t x, uint16_t y) {
 }
 
 bool inBottomNav(uint16_t x, uint16_t y) {
-  return inRect(x, y, 58, 344, 364, 58);
+  return inRect(x, y, 52, 344, 376, 58);
 }
 
 void invalidateLiveData() {
@@ -5257,6 +5370,7 @@ void startVoiceQuestion(bool resuming = false) {
   if (assistantBusy()) return;
   if (!resuming) conversationMisses = 0;
   cancelVoice();
+  musicStop();
   if (!resuming) assistantScroll = assistantMaxScroll = 0;
   const char* status = "PARLE MAINTENANT";
   if (!storedGeminiKey[0]) status = "CLÉ GEMINI ABSENTE";
@@ -5333,7 +5447,7 @@ void serviceVoice() {
     voiceState = SpeechState::Idle;
   }
   if (pendingSpeech.length() && voiceState.load() == SpeechState::Idle && !audioBusy()) {
-    speechRequest = std::move(pendingSpeech);
+    speechRequest = applyPronunciations(pendingSpeech);
     pendingSpeech = "";
     speechId = voiceGeneration;
     voiceState = SpeechState::Queued;
@@ -5366,6 +5480,18 @@ void handleTap(uint16_t x, uint16_t y) {
         cancelVoice();
         appView = AppView::Radar;
       }
+      return;
+    }
+    if (appView == AppView::Music) {
+      const MusicInfo info = musicInfo();
+      if (inRect(x, y, 88, 130, 148, 37)) musicPlay(MusicSource::Brassaranka);
+      else if (inRect(x, y, 244, 130, 148, 37)) musicPlay(MusicSource::Radio);
+      else if (inRect(x, y, 88, 256, 100, 37)) musicSkip(-1);
+      else if (inRect(x, y, 188, 256, 104, 37)) { if (info.active) musicStop(); else musicPlay(info.source); }
+      else if (inRect(x, y, 292, 256, 100, 37)) musicSkip(1);
+      else if (inRect(x, y, 88, 298, 62, 37)) changeVolume(-5);
+      else if (inRect(x, y, 330, 298, 62, 37)) changeVolume(5);
+      else if (inRect(x, y, 166, 336, 148, 46)) appView = AppView::Radar;  // la musique continue
       return;
     }
     if (appView == AppView::Assistant) {
@@ -5550,18 +5676,20 @@ void handleTap(uint16_t x, uint16_t y) {
   }
 
   if (inBottomNav(x, y)) {
-    if (x < 132) {
+    if (x < 116) {
       appView = AppView::Radar;
       recenterMap();
-    } else if (x < 204) {
+    } else if (x < 178) {
       appView = AppView::Settings;
-    } else if (x < 276) {
+    } else if (x < 240) {
       assistantTarget = followingPlane ? trackedHex : "";
       appView = AppView::Assistant;
       startVoiceQuestion(false);  // le micro s'ouvre avec la fenetre
-    } else if (x < 348) {
+    } else if (x < 302) {
       appView = AppView::Joke;
       requestJoke();
+    } else if (x >= 364) {
+      appView = AppView::Music;
     } else {
       appView = AppView::Weather;
       requestWeather();
@@ -6087,6 +6215,8 @@ void setup() {
   connectWifi();
   statusServer.on("/status", HTTP_GET, handleStatus);
   statusServer.on("/audio", HTTP_GET, handleAudioPage);
+  statusServer.on("/mots", handleWords);
+  statusServer.on("/music", HTTP_GET, handleMusic);
   statusServer.on("/audio/tone", HTTP_GET, handleAudioTone);
   statusServer.on("/audio/chime", HTTP_GET, handleAudioChime);
   statusServer.on("/audio/echo", HTTP_GET, handleAudioEcho);
