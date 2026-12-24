@@ -892,8 +892,9 @@ uint16_t rgb565(uint8_t r, uint8_t g, uint8_t b) {
 }
 
 // Carreaux touches par le dessin en cours. Tout ce qui ecrit dans `frame` passe par
-// putPixel ou blendPixel, sauf la construction du fond, qui redessine tout.
+// putPixel, blendPixel ou markSpan, sauf la construction du fond, qui redessine tout.
 TileSet drawnTiles, previousTiles;
+TileHashes* tileHashes = nullptr;
 bool redrawAll = true;
 
 void putPixel(int x, int y, uint16_t color) {
@@ -1071,16 +1072,24 @@ void blendFillCircle(int cx, int cy, int r, uint16_t color, uint8_t alpha) {
   }
 }
 
+// Marque les carreaux d'un segment horizontal, deja limite a l'ecran.
+void markSpan(int from, int to, int y) {
+  for (int column = from / kTileSize; column <= (to - 1) / kTileSize; ++column) drawnTiles.mark(column * kTileSize, y);
+}
+
 void blendRoundRect(int x, int y, int w, int h, int radius, uint16_t color, uint8_t alpha) {
-  for (int yy = y; yy < y + h; ++yy) {
-    for (int xx = x; xx < x + w; ++xx) {
-      const int anchorX = xx < x + radius ? x + radius : (xx >= x + w - radius ? x + w - radius - 1 : xx);
-      const int anchorY = yy < y + radius ? y + radius : (yy >= y + h - radius ? y + h - radius - 1 : yy);
-      const int dx = xx - anchorX;
-      const int dy = yy - anchorY;
-      if (dx * dx + dy * dy <= radius * radius) {
-        blendPixel(xx, yy, color, alpha);
-      }
+  const auto spread = [](uint16_t v) { return (v | (static_cast<uint32_t>(v) << 16)) & 0x07E0F81Fu; };
+  const uint32_t weight = (alpha * 32 + 127) / 255;
+  const uint32_t added = spread(color) * weight;
+  for (int yy = max(y, 0); yy < min(y + h, kHeight); ++yy) {
+    const int inset = roundInset(yy - y, h, radius);
+    const int from = max(x + inset, 0), to = min(x + w - inset, kWidth);
+    if (from >= to) continue;
+    markSpan(from, to, yy);
+    uint16_t* line = frame + yy * kWidth;
+    for (int xx = from; xx < to; ++xx) {
+      const uint32_t mixed = ((spread(line[xx]) * (32 - weight) + added) >> 5) & 0x07E0F81Fu;
+      line[xx] = static_cast<uint16_t>(mixed | (mixed >> 16));
     }
   }
 }
@@ -2138,16 +2147,13 @@ void drawRect(int x, int y, int w, int h, uint16_t color) {
 }
 
 void fillRoundRect(int x, int y, int w, int h, int radius, uint16_t color) {
-  for (int yy = y; yy < y + h; ++yy) {
-    for (int xx = x; xx < x + w; ++xx) {
-      int cx = xx < x + radius ? x + radius : (xx >= x + w - radius ? x + w - radius - 1 : xx);
-      int cy = yy < y + radius ? y + radius : (yy >= y + h - radius ? y + h - radius - 1 : yy);
-      const int dx = xx - cx;
-      const int dy = yy - cy;
-      if (dx * dx + dy * dy <= radius * radius) {
-        putPixel(xx, yy, color);
-      }
-    }
+  for (int yy = max(y, 0); yy < min(y + h, kHeight); ++yy) {
+    const int inset = roundInset(yy - y, h, radius);
+    const int from = max(x + inset, 0), to = min(x + w - inset, kWidth);
+    if (from >= to) continue;
+    markSpan(from, to, yy);
+    uint16_t* line = frame + yy * kWidth;
+    for (int xx = from; xx < to; ++xx) line[xx] = color;
   }
 }
 
@@ -3330,6 +3336,11 @@ void drawRadarFrame() {
 
   // A renvoyer : ce qui vient d'etre dessine, et ce qui l'etait avant et a ete efface.
   previousTiles.add(drawnTiles);
+  if (all) previousTiles.fill(true);
+  if (tileHashes) {
+    if (all) tileHashes->forget();
+    tileHashes->keepChanged(frame, previousTiles);
+  }
   presentFrame(all ? nullptr : &previousTiles);
   redrawAll = false;
   previousTiles = drawnTiles;
@@ -3528,6 +3539,7 @@ bool initDisplay() {
     return false;
   }
   buildRadarAngleBins();
+  tileHashes = static_cast<TileHashes*>(heap_caps_malloc(sizeof(TileHashes), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
   tileBufferSize = 220 * 1024;
   tileBuffer = static_cast<uint8_t*>(heap_caps_malloc(tileBufferSize, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
   if (!tileBuffer) {

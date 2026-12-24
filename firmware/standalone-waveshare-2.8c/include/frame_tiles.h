@@ -81,3 +81,37 @@ struct TileFootprints {
     return false;
   }
 };
+
+// Empreinte de chaque carreau déjà envoyé : un menu redessiné à l'identique n'est pas renvoyé.
+struct TileHashes {
+  uint32_t value[kTilesPerSide * kTilesPerSide];
+  void forget() { memset(value, 0, sizeof(value)); }
+
+  // Retire de `tiles` les carreaux dont le contenu n'a pas changé.
+  void keepChanged(const uint16_t* frame, TileSet& tiles) {
+    constexpr int words = kTilesPerSide * kTileSize / 2;
+    const uint32_t* pixels = reinterpret_cast<const uint32_t*>(frame);
+    for (int tile = 0; tile < kTilesPerSide * kTilesPerSide; ++tile) {
+      if (!tiles.on[tile]) continue;
+      const uint32_t* line = pixels + tile / kTilesPerSide * kTileSize * words + tile % kTilesPerSide * (kTileSize / 2);
+      uint32_t hash = 2166136261u;
+      for (int y = 0; y < kTileSize; ++y, line += words) {
+        for (int x = 0; x < kTileSize / 2; ++x) {
+          hash = (hash ^ line[x]) * 0x9E3779B1u;
+          hash ^= hash >> 15;
+        }
+      }
+      if (!hash) hash = 1;  // 0 : carreau inconnu
+      if (value[tile] == hash) tiles.on[tile] = 0;
+      value[tile] = hash;
+    }
+  }
+};
+
+// Demi-largeur retirée d'une ligne d'un rectangle arrondi.
+inline int roundInset(int line, int height, int radius) {
+  const int away = line < radius ? radius - line : line >= height - radius ? line - (height - radius - 1) : 0;
+  int reach = radius;
+  while (reach > 0 && reach * reach + away * away > radius * radius) --reach;
+  return radius - reach;
+}
