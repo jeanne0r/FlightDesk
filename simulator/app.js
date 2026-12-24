@@ -144,7 +144,7 @@ function saveFavorites() {
 }
 
 function updateAircraft(timeSeconds) {
-  if (state.trafficSource === "live" && state.liveAircraft.length) {
+  if (state.trafficSource === "live") {
     state.aircraft = state.liveAircraft.map((aircraft) => ({
       ...aircraft,
       visible: aircraft.distance <= state.rangeKm,
