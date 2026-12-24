@@ -42,6 +42,7 @@
 #include "ui_font.h"
 #include "aircraft_icon.h"
 #include "alert_rules.h"
+#include "battery_level.h"
 
 namespace {
 
@@ -60,6 +61,7 @@ constexpr uint8_t kTca9554Address = 0x20;
 constexpr int kLcdSck = 2;
 constexpr int kLcdMosi = 1;
 constexpr int kBacklightPin = 6;
+constexpr int kBatteryPin = 4;  // BAT_ADC, tension divisee par 3 (R5 200K, R9 100K)
 
 constexpr uint8_t kExioLcdReset = 1;  // Waveshare LCD_RST = EXIO1
 constexpr uint8_t kExioTouchReset = 2;  // Waveshare TP_RST = EXIO2 in Arduino demo
@@ -312,6 +314,7 @@ std::atomic<bool> vaudNumbers{true};
 std::atomic<bool> autoSleep{true};   // veille apres 5 minutes sans activite
 constexpr uint32_t kSleepAfterMs = 5 * 60 * 1000;
 bool sleeping = false;
+float batteryVolts = 0;
 uint32_t lastActivityMs = 0;
 uint32_t frameMs = 0, presentMs = 0;  // durees moyennes d'une image et de son envoi
 std::atomic<uint8_t> jokeMode{0};  // 0 doux, 1 modere, 2 trash, 3 cochon
@@ -2387,11 +2390,27 @@ String spokenTemperature(float degrees) {
 // Deux fois sur trois environ, on s'adresse au proprietaire par son nom.
 bool greetOwner() { return ownerName[0] && esp_random() % 3 != 0; }
 
-// Consigne pour Gemini ; vide sans nom ou quand ce n'est pas le tour.
-String ownerRule() {
-  if (!greetOwner()) return "";
-  return String("Tu t'adresses à ") + ownerName + ", un ami : glisse son nom une seule fois, naturellement. ";
+// Consigne pour Gemini, vide quand ce n'est pas le tour du nom.
+String ownerRule(bool wanted) {
+  if (!wanted) return "";
+  return String("Obligatoire : adresse-toi à ") + ownerName + ", un ami, et écris son prénom une fois dans le texte. ";
 }
+
+// Gemini oublie souvent la consigne : si le nom manque, la carte l'ajoute elle-meme.
+String withOwner(const String& body, bool wanted, const char* const (&openers)[3]) {
+  if (!wanted || !body.length()) return body;
+  String lower = body, name = ownerName;
+  lower.toLowerCase();
+  name.toLowerCase();
+  if (lower.indexOf(name) >= 0) return body;
+  String opener = openers[esp_random() % 3];
+  opener.replace("@", ownerName);
+  return opener + body;
+}
+
+constexpr const char* kJokeOpeners[3] = {"Écoute ça, @. ", "Tiens, @, une bonne. ", "@, celle-là est pour toi. "};
+constexpr const char* kDetailOpeners[3] = {"Tu savais ça, @ ? ", "Regarde ça, @. ", "@, voilà ce que je sais. "};
+constexpr const char* kReplyOpeners[3] = {"Alors, @. ", "Voilà, @. ", "Écoute, @. "};
 
 String weatherSpeech() {
   if (weatherCode < 0) return "";
@@ -2551,7 +2570,12 @@ void drawMenuPanel(uint16_t green, uint16_t text, uint16_t panel) {
       drawTextCentered(240, 240, "Carte © OpenStreetMap", text, 1);
       drawTextCentered(240, 259, "openstreetmap.org/copyright", text, 0);
       drawTextCentered(240, 284, "Météo Open-Meteo.com", text, 1);
-      drawTextCentered(240, 309, WiFi.status() == WL_CONNECTED ? activeWifiSsid() : "Wi-Fi hors ligne", green, 1);
+      char state[80];
+      const char* network = WiFi.status() == WL_CONNECTED ? activeWifiSsid() : "Wi-Fi hors ligne";
+      const int battery = batteryPercent(batteryVolts);
+      if (battery >= 0) snprintf(state, sizeof(state), "%s    Batterie ~%d %%  (%.2f V)", network, battery, batteryVolts);
+      else strlcpy(state, network, sizeof(state));
+      drawTextCentered(240, 309, state, green, 1);
       drawButton(166, bottomY, halfW, bottomH, "RETOUR", green, text);
       return;
     }
@@ -3165,6 +3189,16 @@ void drawRadarFrame() {
     const uint32_t now = millis();
     if (navVisible(now)) drawScreenNav(green, text, rgb565(1, 12, 12));
     drawAlert(text);
+    const int battery = batteryPercent(batteryVolts);
+    if (battery >= 0 && (navVisible(now) || battery <= 15)) {
+      const uint16_t color = battery <= 15 ? rgb565(255, 92, 80) : text;
+      char label[8];
+      snprintf(label, sizeof(label), "%d %%", battery);
+      drawRoundRect(207, 409, 24, 13, 3, color);
+      fillRect(231, 413, 2, 5, color);
+      fillRect(209, 411, max(1, battery * 20 / 100), 9, color);
+      drawText(239, 408, label, color, 1);
+    }
     if (!trafficLive || trafficFetchFailed || now - snapshotMs >= 20000) {
       char age[36];
       if (trafficLive) snprintf(age, sizeof(age), "TRAFIC %lu S", (unsigned long)((now - snapshotMs) / 1000));
@@ -3901,7 +3935,8 @@ void fetchAircraftAnecdote(const AnecdoteRequest& plane) {
                   "Maximum 300 caracteres au total, sans titre ni markdown. "
                   "N'invente aucun fait sur cet exemplaire, sa destination ou son histoire. "
                   "Si le modele est inconnu, dis que les donnees sont insuffisantes. ";
-  prompt += ownerRule();
+  const bool named = greetOwner();
+  prompt += ownerRule(named);
   prompt += "Vol: "; prompt += plane.callsign;
   prompt += "; type: "; prompt += plane.type;
   prompt += "; immatriculation: "; prompt += plane.registration;
@@ -3945,6 +3980,7 @@ void fetchAircraftAnecdote(const AnecdoteRequest& plane) {
       }
     }
     if (answer.length()) {
+      answer = withOwner(answer, named, kDetailOpeners);
       spokenDetail = answer;
       copyFrenchForScreen(anecdoteAnswer, sizeof(anecdoteAnswer), answer.c_str());
       copyFrenchForScreen(anecdoteStatus, sizeof(anecdoteStatus), "ANECDOTES GEMINI");
@@ -4029,6 +4065,8 @@ void fallbackJoke() {
     strlcpy(jokeAnswer, display.c_str(), sizeof(jokeAnswer));
     strlcpy(jokeStatus, "GAG LOCAL", sizeof(jokeStatus));
     rememberJoke(jokeAnswer);
+    spokenJoke = withOwner(spokenJoke, greetOwner(), kJokeOpeners);
+    copyFrenchForScreen(jokeAnswer, sizeof(jokeAnswer), spokenJoke.c_str());
     return;
   }
   spokenJoke = "";
@@ -4068,7 +4106,8 @@ void fetchJoke() {
             "Pour les nombres, ";
   prompt += numberRule();
   prompt += ". ";
-  prompt += ownerRule();
+  const bool named = greetOwner();
+  prompt += ownerRule(named);
   prompt += "Évite ces chutes déjà racontées : ";
   for (int i = 0; i < jokeHistoryCount; ++i) {
     prompt += "\n- ";
@@ -4106,6 +4145,8 @@ void fetchJoke() {
       }
       if (jokeAnswer[0] && !jokeWasShown(jokeAnswer)) {
         rememberJoke(jokeAnswer);
+        spokenJoke = withOwner(spokenJoke, named, kJokeOpeners);
+        copyFrenchForScreen(jokeAnswer, sizeof(jokeAnswer), spokenJoke.c_str());
         copyFrenchForScreen(jokeStatus, sizeof(jokeStatus), "GAG GEMINI");
         http.end();
         break;
@@ -4383,6 +4424,8 @@ void handleStatus() {
   doc["vaud_numbers"] = vaudNumbers.load();
   doc["auto_sleep"] = autoSleep.load();
   doc["sleeping"] = sleeping;
+  doc["battery_v"] = roundf(batteryVolts * 100) / 100;
+  doc["battery_pct"] = batteryPercent(batteryVolts);
   doc["alert_mode"] = alertMode.load();
   doc["alert_last"] = alertHex;
   doc["alert_kind"] = static_cast<int>(alertKind);
@@ -5662,9 +5705,10 @@ void fetchAssistantReply() {
                        "Pour les nombres, ";
   instruction += numberRule();
   instruction += ". ";
+  const bool named = greetOwner();
   if (ownerName[0]) {
     instruction += String("La personne qui te parle s'appelle ") + ownerName + ". Sois amical et tutoie-la. ";
-    instruction += greetOwner() ? "Glisse son nom une fois dans cette réponse. "
+    instruction += named ? "Écris obligatoirement son prénom une fois dans cette réponse. "
                                 : "Ne dis pas son nom dans cette réponse, sauf si elle le demande. ";
   }
   if (openAssistant.load()) instruction += "Réponds sur tous les sujets. Utilise les informations du radar uniquement si la question le demande. ";
@@ -5761,6 +5805,7 @@ void fetchAssistantReply() {
       return;
     }
   }
+  assistantResult = withOwner(assistantResult, named, kReplyOpeners);
   assistantResultStatus = "GEMINI";
 }
 
@@ -6092,8 +6137,20 @@ void serviceAudioStart(uint32_t now) {
   }
 }
 
+void readBattery(uint32_t now) {
+  static uint32_t lastMs = 0;
+  if (lastMs && now - lastMs < 5000) return;
+  lastMs = now;
+  uint32_t total = 0;
+  for (int i = 0; i < 16; ++i) total += analogReadMilliVolts(kBatteryPin);
+  // Correction 0,981 reprise de l'exemple officiel Waveshare.
+  const float volts = total / 16.0f * 3.0f / 1000.0f / 0.980952f;
+  batteryVolts = batteryVolts > 0 && fabsf(volts - batteryVolts) < 0.4f ? batteryVolts * 0.8f + volts * 0.2f : volts;
+}
+
 void loop() {
   const uint32_t now = millis();
+  readBattery(now);
   rtcUptimeS = now / 1000;
   statusServer.handleClient();
   serviceAudioStart(now);

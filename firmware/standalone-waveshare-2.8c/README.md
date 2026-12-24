@@ -57,6 +57,10 @@ les téléchargements et ralentit le Wi-Fi et le processeur. Le premier toucher 
 sans rien sélectionner. La carte reste sous tension : ce n’est pas un arrêt complet.
 Commande de test : `/display/sleep?on=1` ou `on=0`.
 
+**Batterie** : le pourcentage s’affiche en bas du radar avec la barre, tout le temps sous
+15 %, et dans **RÉGL → INFO** avec la tension (GPIO4). C’est une estimation : elle est trop
+haute pendant la charge.
+
 **ALERTES** signale par un bandeau de 15 secondes un code d’urgence 7500, 7600 ou 7700
 sur tout le radar, un hélicoptère à moins de 10 km de la maison, un appareil militaire
 ou rare à moins de 50 km. Toucher le bandeau ouvre la fiche. Un appareil n’alerte
@@ -65,7 +69,8 @@ soit affiché et libre, se limite au rayon choisi et ne fonctionne pas en veille
 
 **PROPRIÉTAIRE** ouvre le clavier. Le nom s’affiche au démarrage et dans **RÉGL → INFO**.
 Il est envoyé à Gemini, qui l’emploie environ deux fois sur trois dans les gags, les
-réponses et les détails. Sans nom enregistré, rien n’est envoyé.
+réponses et les détails. Si Gemini l’oublie,
+la carte l’ajoute elle-même. Sans nom enregistré, rien n’est envoyé.
 
 La carte utilise les données [OpenStreetMap](https://www.openstreetmap.org/copyright),
 distribuées sous licence ODbL. Le crédit s’affiche au démarrage et dans **RÉGL → INFO**. Le trafic provient dans l'ordre d'[adsb.fi](https://adsb.fi/),
