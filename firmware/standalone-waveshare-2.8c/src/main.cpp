@@ -562,7 +562,8 @@ void restartBoard() {
   rtcResetReason = ESP_RST_SW;
   rtcResetMarker = kNetworkMarker;
   // Previent la box : sinon elle garde l'ancienne session et peut refuser la nouvelle.
-  WiFi.disconnect(true);
+  // Sans éteindre la radio : une tâche en pleine connexion planterait.
+  WiFi.disconnect(false);
   delay(150);
   software_reset();
   while (true) {}
@@ -4911,6 +4912,7 @@ void initOta() {
   ArduinoOTA.setHostname("flightdesk-waveshare-28c");
   ArduinoOTA.onStart([]() {
     Log.println("[OTA] Start");
+    musicStop();
     Preferences audioPrefs;
     if (audioPrefs.begin("audio", false)) {
       audioPrefs.putUChar("bootfail", 0);
@@ -6120,6 +6122,14 @@ void ensureFullReset() {
                        reason == TG1WDT_CPU_RESET || reason == RTCWDT_CPU_RESET;
   if (cpuOnly) {
     rtcResetReason = esp_reset_reason();
+    // L'ancien firmware a planté pendant son redémarrage demandé : le nouveau n'a encore rien
+    // fait. On le représente comme neuf, sinon le reset ci-dessous remettrait l'ancien.
+    if (networkMarker == kNetworkMarker && rtcPlannedRestart == kNetworkMarker) {
+      const esp_partition_t* running = esp_ota_get_running_partition();
+      esp_ota_img_states_t state;
+      if (esp_ota_get_state_partition(running, &state) == ESP_OK && state == ESP_OTA_IMG_PENDING_VERIFY)
+        esp_ota_set_boot_partition(running);
+    }
     rtcResetMarker = kNetworkMarker;
     software_reset();
     while (true) {}
