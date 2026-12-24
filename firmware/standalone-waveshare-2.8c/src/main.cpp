@@ -2486,13 +2486,10 @@ void drawMenuPanel(uint16_t green, uint16_t text, uint16_t panel) {
       drawTextCentered(240, 244, url.c_str(), text, 1);
     }
   }
-  if (audioReady()) {
-    drawMicrophone(160, 297, green, text);
-    drawListen(222, 297, green, text);
-  }
-  drawButton(94, 335, 92, 31, "CONFIG", green, text);
-  drawButton(192, 335, 92, 31, "ECRIRE", green, text);
-  drawButton(290, 335, 92, 31, "RETOUR", green, text);
+  drawButton(94, 319, 108, 34, "CONFIG", green, text);
+  if (audioReady()) drawMicrophone(213, 319, green, text);
+  else drawButton(208, 319, 64, 34, "ECRIRE", green, text);  // secours sans micro
+  drawButton(278, 319, 108, 34, "RETOUR", green, text);
 }
 
 void drawButton(int x, int y, int w, int h, const char* label, uint16_t border, uint16_t text) {
@@ -4921,8 +4918,9 @@ void updateAssistantContext() {
 }
 
 void startVoiceQuestion(bool resuming = false) {
-  if (!audioReady() || assistantBusy()) return;
-  conversation = true;
+  if (!audioReady()) return;
+  conversation = true;  // si une reponse est en cours, le micro s'ouvrira juste apres
+  if (assistantBusy()) return;
   if (!resuming) conversationMisses = 0;
   cancelVoice();
   if (!resuming) assistantScroll = assistantMaxScroll = 0;
@@ -5036,7 +5034,7 @@ void handleTap(uint16_t x, uint16_t y) {
     if (appView == AppView::Assistant) {
       if (assistantKeyboard) {
         handleAssistantKeyboard(x, y);
-      } else if (audioReady() && inRect(x, y, 160, 297, 54, 34)) {
+      } else if (audioReady() && inRect(x, y, 208, 314, 64, 44)) {
         if (capturing) {  // deuxieme appui : coupe le micro
           conversation = false;
           cancelVoice();
@@ -5044,16 +5042,13 @@ void handleTap(uint16_t x, uint16_t y) {
         } else {
           startVoiceQuestion(false);
         }
-      } else if (audioReady() && inRect(x, y, 222, 297, 90, 34) && (capturing || !assistantBusy())) {
-        if (capturing) cancelVoice();
-        toggleSpeech(spokenAssistant);
-      } else if (inRect(x, y, 94, 335, 92, 31)) {
+      } else if (inRect(x, y, 94, 319, 108, 34)) {
         startWifiPortal();
-      } else if (inRect(x, y, 192, 335, 92, 31) && (capturing || !assistantBusy())) {
+      } else if (!audioReady() && inRect(x, y, 208, 319, 64, 34) && !assistantBusy()) {
         cancelVoice();
         assistantNumeric = false;
         assistantKeyboard = true;
-      } else if (inRect(x, y, 290, 335, 92, 31)) {
+      } else if (inRect(x, y, 278, 319, 108, 34)) {
         cancelVoice();
         assistantStatus[0] = 0;
         appView = AppView::Radar;
@@ -5207,6 +5202,7 @@ void handleTap(uint16_t x, uint16_t y) {
     } else if (x < 276) {
       assistantTarget = followingPlane ? trackedHex : "";
       appView = AppView::Assistant;
+      startVoiceQuestion(false);  // le micro s'ouvre avec la fenetre
     } else if (x < 348) {
       appView = AppView::Joke;
       requestJoke();

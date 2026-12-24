@@ -24,7 +24,7 @@ d'avion.
   **PREFS** permet de choisir **GAGS DOUX** (par défaut), **GAGS MODÉRÉS**, **GAGS TRASH** ou **GAGS COCHONS**, et de régler le périmètre de l’assistant.
 - **DÉTAILS** et **GAG** affichent du texte que l'on peut faire défiler. Les gags
   viennent de Gemini avec une réserve locale en cas de panne. Leur historique évite les répétitions et survit au redémarrage.
-- **IA → ÉCRIRE** ouvre le clavier tactile. Gemini garde les huit derniers
+- **IA** ouvre le micro directement. Gemini garde les huit derniers
   échanges en mémoire pendant la session. Il utilise les nombres vaudois ou français,
   selon **RÉGL → PREFS**.
 - **MÉTÉO** affiche les conditions locales et les prévisions sur trois jours.
@@ -34,13 +34,13 @@ réapparaître sans sélectionner un avion. **RÉGL → PREFS** permet de la gar
 visible, de régler le volume et de choisir la voix homme ou femme.
 
 Après confirmation manuelle du câblage et démarrage de l’I2S, le micro de
-la fiche avion ou de la fenêtre IA ouvre une conversation : il attend une phrase,
+la fiche avion ou l’ouverture de la fenêtre IA lance une conversation : il attend une phrase,
 s’arrête après une seconde de silence (12 s au plus) et se rallume après chaque
-réponse. Un deuxième appui, le clavier ou RETOUR le coupe. Il se met en pause après
+réponse. Un deuxième appui, ou RETOUR, le coupe. Il se met en pause après
 deux minutes sans parole. Rien n’est envoyé tant que personne ne parle.
 La question audio est envoyée à Gemini avec le contexte du radar et les
 échanges précédents. La fiche cible le vol choisi et la commande IA du
-radar utilise le vol suivi. Le clavier reste accessible sans matériel audio.
+radar utilise le vol suivi. Sans matériel audio, **ÉCRIRE** remplace le micro.
 
 Gemini lit les réponses, anecdotes et gags. **ÉCOUTER** relance la lecture
 ou lit les prévisions météo. **STOP** interrompt la lecture. Les indications
