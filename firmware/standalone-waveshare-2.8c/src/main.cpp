@@ -2556,7 +2556,7 @@ void drawMenuPanel(uint16_t green, uint16_t text, uint16_t panel) {
     return;
   }
   if (appView == AppView::Settings && preferencesOpen) {
-    drawPanelFrame("PRÉFÉRENCES");
+    drawPanelFrame("AVANCÉ");
     char rotation[20];
     snprintf(rotation, sizeof(rotation), "ROTATION %d°", screenRotation);
     const char* labels[] = {maleVoice.load() ? "VOIX HOMME" : "VOIX FEMME", jokeMode == 3 ? "GAGS COCHONS" : jokeMode == 2 ? "GAGS TRASH" : jokeMode == 1 ? "GAGS MODÉRÉS" : "GAGS DOUX",
@@ -2613,7 +2613,7 @@ void drawMenuPanel(uint16_t green, uint16_t text, uint16_t panel) {
     }
     drawPanelFrame("RÉGLAGES");
     drawButton(leftX, 130, halfW, 37, "INFO", green, text);
-    drawButton(rightX, 130, halfW, 37, "PRÉFS", green, text);
+    drawButton(rightX, 130, halfW, 37, "AVANCÉ", green, text);
     char npa[16];
     snprintf(npa, sizeof(npa), "NPA %s", currentPostal);
     drawButton(leftX, 172, halfW, 37, npa, green, text);

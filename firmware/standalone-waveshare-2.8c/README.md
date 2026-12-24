@@ -21,16 +21,16 @@ d'avion.
 - La fiche affiche le départ et l'arrivée lorsque connus. Touche la photo
   pour l'agrandir. La carte et les images sont chargées par Wi-Fi.
 - **RÉGL** permet de saisir un NPA, modifier le rayon et régler la luminosité.
-  **PRÉFS** permet de choisir **GAGS DOUX** (par défaut), **GAGS MODÉRÉS**, **GAGS TRASH** ou **GAGS COCHONS**.
+  **AVANCÉ** permet de choisir **GAGS DOUX** (par défaut), **GAGS MODÉRÉS**, **GAGS TRASH** ou **GAGS COCHONS**.
 - **DÉTAILS** et **GAG** affichent du texte que l'on peut faire défiler. Les gags
   viennent de Gemini avec une réserve locale en cas de panne. Leur historique évite les répétitions et survit au redémarrage.
 - **IA** ouvre le micro directement. Gemini garde les huit derniers
   échanges en mémoire pendant la session. Il utilise les nombres vaudois ou français,
-  selon **RÉGL → PRÉFS**.
+  selon **RÉGL → AVANCÉ**.
 - **MÉTÉO** affiche les conditions locales et les prévisions sur trois jours.
 
 La barre du radar se masque après 8 secondes. Le premier toucher la fait
-réapparaître sans sélectionner un avion. **RÉGL → PRÉFS** permet de la garder
+réapparaître sans sélectionner un avion. **RÉGL → AVANCÉ** permet de la garder
 visible, de régler le volume et de choisir la voix homme ou femme.
 
 Après confirmation manuelle du câblage et démarrage de l’I2S, le micro de
@@ -49,7 +49,7 @@ Le firmware ne pilote pas les LED internes propres à la Ball. La synthèse
 vocale conserve les accents et suit le choix **VAUDOIS** ou **FRANÇAIS**. L’audio arrive en
 flux à 24 kHz, est converti à 16 kHz et se lit pendant le téléchargement.
 
-**RÉGL → PRÉFS → ROTATION** tourne l’écran au degré près, tactile compris.
+**RÉGL → AVANCÉ → ROTATION** tourne l’écran au degré près, tactile compris.
 Hors 0°, l’affichage est plus lent. Secours : `http://<ip>:8081/display/rotation?deg=0`.
 
 **VEILLE 5 MIN** éteint l’écran après cinq minutes sans toucher ni parole, arrête
