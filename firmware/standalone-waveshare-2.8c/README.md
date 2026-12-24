@@ -21,16 +21,16 @@ d'avion.
 - La fiche affiche le départ et l'arrivée lorsque connus. Touche la photo
   pour l'agrandir. La carte et les images sont chargées par Wi-Fi.
 - **RÉGL** permet de saisir un NPA, modifier le rayon et régler la luminosité.
-  **PREFS** permet de choisir **GAGS DOUX** (par défaut), **GAGS MODÉRÉS**, **GAGS TRASH** ou **GAGS COCHONS**, et de régler le périmètre de l’assistant.
+  **PRÉFS** permet de choisir **GAGS DOUX** (par défaut), **GAGS MODÉRÉS**, **GAGS TRASH** ou **GAGS COCHONS**, et de régler le périmètre de l’assistant.
 - **DÉTAILS** et **GAG** affichent du texte que l'on peut faire défiler. Les gags
   viennent de Gemini avec une réserve locale en cas de panne. Leur historique évite les répétitions et survit au redémarrage.
 - **IA** ouvre le micro directement. Gemini garde les huit derniers
   échanges en mémoire pendant la session. Il utilise les nombres vaudois ou français,
-  selon **RÉGL → PREFS**.
+  selon **RÉGL → PRÉFS**.
 - **MÉTÉO** affiche les conditions locales et les prévisions sur trois jours.
 
 La barre du radar se masque après 8 secondes. Le premier toucher la fait
-réapparaître sans sélectionner un avion. **RÉGL → PREFS** permet de la garder
+réapparaître sans sélectionner un avion. **RÉGL → PRÉFS** permet de la garder
 visible, de régler le volume et de choisir la voix homme ou femme.
 
 Après confirmation manuelle du câblage et démarrage de l’I2S, le micro de
@@ -43,13 +43,13 @@ La question audio est envoyée à Gemini avec le contexte du radar et les
 radar utilise le vol suivi. Sans matériel audio, **ÉCRIRE** remplace le micro.
 
 Gemini lit les réponses, anecdotes et gags. **ÉCOUTER** relance la lecture
-des anecdotes ou lit les prévisions météo. **STOP** interrompt la lecture. Les indications
+des anecdotes. La météo est lue à l’ouverture. **STOP** interrompt la lecture. Les indications
 colorées sur l’écran signalent l’écoute, la préparation et la lecture.
 Le firmware ne pilote pas les LED internes propres à la Ball. La synthèse
 vocale conserve les accents et suit le choix **VAUDOIS** ou **FRANÇAIS**. L’audio arrive en
 flux à 24 kHz, est converti à 16 kHz et se lit pendant le téléchargement.
 
-**RÉGL → PREFS → ROTATION** tourne l’écran au degré près, tactile compris.
+**RÉGL → PRÉFS → ROTATION** tourne l’écran au degré près, tactile compris.
 Hors 0°, l’affichage est plus lent. Secours : `http://<ip>:8081/display/rotation?deg=0`.
 
 **VEILLE 5 MIN** éteint l’écran après cinq minutes sans toucher ni parole, arrête
@@ -67,11 +67,13 @@ d'adsb.lol et d'Airplanes.live.
 
 ## Configuration Gemini
 
-Depuis l'écran, ouvrir **IA → CONFIG**. Se connecter au réseau
+Depuis l'écran, ouvrir **RÉGL → WI-FI ET IA**, puis scanner le QR code.
+Un second QR code ouvre la page une fois le téléphone relié à la carte. Sans
+Wi-Fi, cet écran s’affiche tout seul. Se connecter au réseau
 `FlightDesk-Setup` avec le mot de passe affiché, puis ouvrir
 `http://192.168.4.1/ai` sur le téléphone. Si le téléphone est déjà sur le
-même Wi-Fi que l'écran, l'adresse locale affichée sous celle du portail
-fonctionne également (par exemple `http://192.168.1.159/ai`). La clé API est
+même Wi-Fi que l'écran, son adresse locale fonctionne aussi une fois cet écran
+ouvert (par exemple `http://192.168.1.159/ai`). La clé API est
 enregistrée dans la
 mémoire NVS de l'appareil, sans passer par le simulateur. Après enregistrement,
 l'ESP32 appelle `gemini-3.5-flash-lite` pour vérifier l'accès au modèle. Le

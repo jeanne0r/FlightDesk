@@ -37,6 +37,8 @@
 #endif
 #include "google_roots.h"
 #include "photo_decode.h"
+#include <DNSServer.h>
+#include <qrcode.h>
 #include "ui_font.h"
 #include "aircraft_icon.h"
 
@@ -105,7 +107,7 @@ int lastPhotoHttpCode = 0;
 char lastPhotoStatus[120] = "aucune photo";
 char storedGeminiKey[128] = "";
 char setupApPassword[13] = "";
-char geminiStatus[64] = "CLE ABSENTE";
+char geminiStatus[64] = "CLÉ ABSENTE";
 int lastGeminiHttpCode = 0;
 bool geminiTlsOk = false;
 volatile bool geminiTestRequested = false;
@@ -264,6 +266,8 @@ std::atomic<bool> enrichInProgress{false};
 std::atomic<bool> enrichResultReady{false};
 TaskHandle_t enrichTaskHandle = nullptr;
 bool setupPortalActive = false;
+DNSServer setupDns;          // fait s'ouvrir la page de reglage toute seule sur le telephone
+bool wifiOpenedAuto = false; // page ouverte parce que le reseau manquait
 bool setupApStarted = false;
 bool otaStarted = false;
 char storedSsid[33] = "";
@@ -473,7 +477,7 @@ float weatherWindKmh = 0;
 int weatherHumidity = 0;
 int weatherCode = -1;
 struct WeatherForecastDay {
-  char date[6];
+  char date[8];
   int code;
   float highC;
   float lowC;
@@ -508,7 +512,7 @@ char* assistantAudio = nullptr;
 std::atomic<int> assistantHttp{0};
 String spokenJoke, spokenDetail, spokenAssistant;
 std::atomic<bool> jokeDone{false}, detailDone{false};
-bool speakJoke = false, speakDetail = false, capturing = false, playing = false;
+bool speakWeather = false, speakJoke = false, speakDetail = false, capturing = false, playing = false;
 // Conversation : le micro se rallume apres chaque reponse, tant que la fenetre IA est ouverte.
 bool conversation = false;
 int conversationMisses = 0;      // echecs ou phrases incomprises de suite
@@ -526,7 +530,7 @@ bool speechBusy() {
 void cancelVoice() {
   audioCancelVoice();
   ++voiceGeneration;
-  capturing = playing = speakJoke = speakDetail = false;
+  capturing = playing = speakJoke = speakDetail = speakWeather = false;
   pendingSpeech = "";
   voiceNotice = "";
 }
@@ -1266,7 +1270,7 @@ double bearingDeg(double lat1, double lon1, double lat2, double lon2) {
   return bearing;
 }
 
-String toDisplayText(const String &input) {
+String toAsciiText(const String &input) {
   static constexpr const char *replacements[][2] = {
     {"à", "a"}, {"â", "a"}, {"ä", "a"}, {"ç", "c"}, {"é", "e"}, {"è", "e"}, {"ê", "e"}, {"ë", "e"},
     {"î", "i"}, {"ï", "i"}, {"ô", "o"}, {"ö", "o"}, {"ù", "u"}, {"û", "u"}, {"ü", "u"},
@@ -1301,7 +1305,7 @@ void copyClean(char* dst, size_t dstLen, const char* src, const char* fallback) 
   if (value) {
     for (const unsigned char* c = (const unsigned char*)value; *c; ++c) {
       if (*c < 128) continue;
-      normalized = toDisplayText(value);
+      normalized = toAsciiText(value);
       value = normalized.c_str();
       break;
     }
@@ -1738,8 +1742,8 @@ void applyTrafficResult() {
         copyClean(next.registration, sizeof(next.registration), previous.registration, next.registration);
         copyClean(next.airline, sizeof(next.airline), previous.airline, "");
         copyClean(next.route, sizeof(next.route), previous.route, next.route);
-        copyClean(next.departure, sizeof(next.departure), previous.departure, "");
-        copyClean(next.arrival, sizeof(next.arrival), previous.arrival, "");
+        copyFrenchForScreen(next.departure, sizeof(next.departure), previous.departure);
+        copyFrenchForScreen(next.arrival, sizeof(next.arrival), previous.arrival);
         copyClean(next.photo, sizeof(next.photo), previous.photo, "");
         copyClean(next.photoUrl, sizeof(next.photoUrl), previous.photoUrl, "");
         next.enriched = true;
@@ -1874,7 +1878,7 @@ void applyFlightRoute(LivePlane& p, JsonVariantConst route) {
   copyFrenchForScreen(p.departure, sizeof(p.departure), from);
   copyFrenchForScreen(p.arrival, sizeof(p.arrival), to);
   if (*airline) copyClean(p.airline, sizeof(p.airline), airline, p.airline);
-  if (*from && *to) snprintf(p.route, sizeof(p.route), "%.15s -> %.15s", p.departure, p.arrival);
+  if (*from && *to) copyClean(p.route, sizeof(p.route), (String(p.departure) + " -> " + p.arrival).c_str(), "");
 }
 
 // Remplace un code OACI par le nom de l'aeroport ; garde le code si la base ne repond pas.
@@ -1936,7 +1940,7 @@ LivePlane enrichPlane(LivePlane p) {
         if (recent && first > 0) {
           airportName(p.departure, sizeof(p.departure), route.substring(0, first));
           airportName(p.arrival, sizeof(p.arrival), route.substring(route.lastIndexOf('-') + 1));
-          snprintf(p.route, sizeof(p.route), "%.15s -> %.15s", p.departure, p.arrival);
+          copyClean(p.route, sizeof(p.route), (String(p.departure) + " -> " + p.arrival).c_str(), "");
         }
       }
     }
@@ -1988,8 +1992,8 @@ void applyEnrichedPlane() {
     if (!p.hex[0] || strcmp(livePlanes[current].hex, p.hex)) continue;
     LivePlane& target = livePlanes[current];
     copyClean(target.route, sizeof(target.route), p.route, target.route);
-    copyClean(target.departure, sizeof(target.departure), p.departure, "");
-    copyClean(target.arrival, sizeof(target.arrival), p.arrival, "");
+    copyFrenchForScreen(target.departure, sizeof(target.departure), p.departure);
+    copyFrenchForScreen(target.arrival, sizeof(target.arrival), p.arrival);
     copyClean(target.type, sizeof(target.type), p.type, target.type);
     copyClean(target.registration, sizeof(target.registration), p.registration, target.registration);
     copyClean(target.airline, sizeof(target.airline), p.airline, "");
@@ -2087,13 +2091,59 @@ uint8_t glyphRow(char c, int row) {
   return 0x00;
 }
 
+// Lit un caractere UTF-8 et rend sa place dans la police (voir tools/generate_ui_font.py).
+int glyphIndex(const unsigned char*& c) {
+  uint32_t code = *c++;
+  if (code >= 0x80) {
+    int extra = code >= 0xF0 ? 3 : code >= 0xE0 ? 2 : code >= 0xC0 ? 1 : 0;
+    code &= extra == 3 ? 0x07 : extra == 2 ? 0x0F : 0x1F;
+    if (!extra) return -1;
+    for (; extra; --extra) {
+      if ((*c & 0xC0) != 0x80) return -1;  // caractere tronque
+      code = (code << 6) | (*c++ & 0x3F);
+    }
+  }
+  if (code >= 32 && code <= 126) return code - 32;
+  if (code >= 0xA0 && code <= 0xFF) return 95 + code - 0xA0;
+  if (code == 0x152 || code == 0x153) return 191 + code - 0x152;
+  return '?' - 32;
+}
+
+// Garde les caracteres que la police sait dessiner, convertit les autres.
+String toDisplayText(const String &input) {
+  String text;
+  text.reserve(input.length());
+  const auto* c = reinterpret_cast<const unsigned char*>(input.c_str());
+  while (*c) {
+    const auto* start = c;
+    if (*c == '\n') { text += '\n'; ++c; continue; }
+    if (*c < 0x80) { if (*c >= 32 && *c <= 126) text += static_cast<char>(*c); else if (*c == '\t') text += ' '; ++c; continue; }
+    while ((*++c & 0xC0) == 0x80) {}
+    char symbol[5] = "";
+    memcpy(symbol, start, min<size_t>(c - start, 4));
+    const unsigned char* probe = reinterpret_cast<const unsigned char*>(symbol);
+    const int index = glyphIndex(probe);
+    if (index < 0) continue;
+    if (!strcmp(symbol, "’") || !strcmp(symbol, "‘")) text += '\'';
+    else if (!strcmp(symbol, "“") || !strcmp(symbol, "”")) text += '"';
+    else if (!strcmp(symbol, "–") || !strcmp(symbol, "—") || !strcmp(symbol, "‑")) text += '-';
+    else if (!strcmp(symbol, "…")) text += "...";
+    else if (!strcmp(symbol, "\u00a0") || !strcmp(symbol, "\u202f") || !strcmp(symbol, "\u2009")) text += ' ';
+    else if (index != '?' - 32) text += symbol;
+  }
+  text.replace("« ", "«\u00a0");  // pas de guillemet seul en bout de ligne
+  text.replace(" »", "\u00a0»");
+  return text;
+}
+
 int textWidth(const char* text, int scale) {
   const UiGlyph* glyphs = scale >= 3 ? kUiGlyphs27 :
                           scale == 2 ? kUiGlyphs18 :
                           scale == 1 ? kUiGlyphs12 : kUiGlyphs9;
   int width = 0;
-  for (const unsigned char* c = reinterpret_cast<const unsigned char*>(text); *c; ++c) {
-    const int index = *c >= 32 && *c <= 126 ? *c - 32 : '?' - 32;
+  for (const unsigned char* c = reinterpret_cast<const unsigned char*>(text); *c;) {
+    const int index = glyphIndex(c);
+    if (index < 0) continue;
     UiGlyph glyph;
     memcpy_P(&glyph, &glyphs[index], sizeof(glyph));
     width += glyph.advance;
@@ -2108,8 +2158,9 @@ void drawText(int x, int y, const char* text, uint16_t color, int scale = 1) {
   const uint8_t* pixels = scale >= 3 ? kUiPixels27 :
                           scale == 2 ? kUiPixels18 :
                           scale == 1 ? kUiPixels12 : kUiPixels9;
-  for (const unsigned char* c = reinterpret_cast<const unsigned char*>(text); *c; ++c) {
-    const int index = *c >= 32 && *c <= 126 ? *c - 32 : '?' - 32;
+  for (const unsigned char* c = reinterpret_cast<const unsigned char*>(text); *c;) {
+    const int index = glyphIndex(c);
+    if (index < 0) continue;
     UiGlyph glyph;
     memcpy_P(&glyph, &glyphs[index], sizeof(glyph));
     for (int row = 0; row < glyph.height; ++row) {
@@ -2230,7 +2281,7 @@ void drawMapWatermark(uint16_t terrain, uint16_t forest, uint16_t road, uint16_t
 
 const char* weatherCodeLabel(int code) {
   if (code == 0) return "SOLEIL";
-  if (code == 1 || code == 2) return "ECLAIRC.";
+  if (code == 1 || code == 2) return "ÉCLAIRCIES";
   if (code == 3) return "COUVERT";
   if (code == 45 || code == 48) return "BROUILLARD";
   if (code >= 51 && code <= 67) return "PLUIE";
@@ -2238,7 +2289,7 @@ const char* weatherCodeLabel(int code) {
   if (code >= 80 && code <= 82) return "AVERSES";
   if (code >= 85 && code <= 86) return "NEIGE";
   if (code >= 95) return "ORAGE";
-  return "CONDITIONS VARIABLES";
+  return "VARIABLE";
 }
 
 const char *spokenWeather(int code) {
@@ -2284,7 +2335,7 @@ String weatherSpeech() {
 void drawAssistantKeyboard(uint16_t green, uint16_t text) {
   fillRoundRect(55, 87, 370, 315, 18, rgb565(8, 20, 24));
   drawRoundRect(55, 87, 370, 315, 18, green);
-  drawTextCentered(240, 105, ownerKeyboard ? "PROPRIETAIRE" : "ECRIRE A GEMINI", green, 2);
+  drawTextCentered(240, 105, ownerKeyboard ? "PROPRIÉTAIRE" : "ÉCRIRE À GEMINI", green, 2);
   String preview = ownerKeyboard ? ownerInput : assistantInput;
   while (preview.length() && textWidth(preview.c_str(), 1) > 314) preview.remove(0, 1);
   drawText(83, 132, preview.length() ? preview.c_str() : ownerKeyboard ? "Ton nom" : "Ta question", text);
@@ -2304,9 +2355,42 @@ void drawAssistantKeyboard(uint16_t green, uint16_t text) {
   drawButton(258, 344, 114, 33, ownerKeyboard ? "OK" : "ENVOYER", green, text);
 }
 
-void drawMicrophone(int x, int y, uint16_t green, uint16_t text) {
-  drawButton(x, y, 54, 34, "", green, text);
-  const int cx = x + 27;
+// QR code clair sur fond noir du panneau, avec sa marge blanche. Calcule une fois par texte.
+uint8_t qrModules[41 * 41];
+int qrSize = 0;
+String qrText;
+
+void drawQrCode(int cx, int cy, int size, const char* value) {
+  if (qrText != value) {
+    qrText = value;
+    qrSize = 0;
+    esp_qrcode_config_t config = {};
+    config.display_func = [](esp_qrcode_handle_t code) {
+      const int n = esp_qrcode_get_size(code);
+      if (n > 41) return;
+      for (int y = 0; y < n; ++y) for (int x = 0; x < n; ++x) qrModules[y * n + x] = esp_qrcode_get_module(code, x, y);
+      qrSize = n;
+    };
+    config.max_qrcode_version = 6;
+    config.qrcode_ecc_level = ESP_QRCODE_ECC_LOW;
+    esp_qrcode_generate(&config, value);
+  }
+  if (!qrSize) return;
+  const int cell = size / (qrSize + 6);
+  const int box = cell * (qrSize + 6);
+  fillRoundRect(cx - box / 2, cy - box / 2, box, box, 6, 0xFFFF);
+  const int left = cx - cell * qrSize / 2, top = cy - cell * qrSize / 2;
+  for (int y = 0; y < qrSize; ++y) {
+    for (int x = 0; x < qrSize; ++x) {
+      if (qrModules[y * qrSize + x]) fillRect(left + x * cell, top + y * cell, cell, cell, 0);
+    }
+  }
+}
+
+void drawMicrophone(int x, int y, uint16_t green, uint16_t text, int width = 54, int height = 34) {
+  drawButton(x, y, width, height, "", green, text);
+  const int cx = x + width / 2;
+  y += (height - 34) / 2;
   const uint16_t color = capturing ? rgb565(255, 166, 55) : green;
   fillRoundRect(cx - 4, y + 4, 9, 15, 4, color);
   drawLine(cx - 8, y + 13, cx - 8, y + 19, color);
@@ -2319,7 +2403,7 @@ void drawMicrophone(int x, int y, uint16_t green, uint16_t text) {
 }
 
 void drawListen(int x, int y, uint16_t green, uint16_t text) {
-  if (audioReady()) drawButton(x, y, 90, 34, speechBusy() ? "STOP" : "ECOUTER", green, text);
+  if (audioReady()) drawButton(x, y, 90, 34, speechBusy() ? "STOP" : "ÉCOUTER", green, text);
 }
 
 void drawMenuPanel(uint16_t green, uint16_t text, uint16_t panel) {
@@ -2347,157 +2431,179 @@ void drawMenuPanel(uint16_t green, uint16_t text, uint16_t panel) {
     drawAssistantKeyboard(green, text);
     return;
   }
+  // Cadre commun, agrandi jusqu'au bord utile du cercle.
+  const auto drawPanelFrame = [&](const char* title) {
+    blendRoundRect(64, 88, 352, 304, 26, rgb565(2, 13, 14), 240);
+    drawRoundRect(64, 88, 352, 304, 26, green);
+    drawTextCentered(240, 102, title, green, 2);
+  };
+  const int leftX = 88, rightX = 244, halfW = 148, bottomY = 340, bottomH = 38;
   if (appView == AppView::Settings && preferencesOpen && rotationOpen) {
-    fillRoundRect(72, 96, 336, 276, 22, rgb565(8, 20, 24));
-    drawRoundRect(72, 96, 336, 276, 22, green);
-    drawTextCentered(240, 120, "ROTATION ECRAN", green, 2);
+    drawPanelFrame("ROTATION ÉCRAN");
     char angle[16];
-    snprintf(angle, sizeof(angle), "%d DEGRES", screenRotation);
-    drawTextCentered(240, 162, angle, text, 2);
+    snprintf(angle, sizeof(angle), "%d°", screenRotation);
+    drawTextCentered(240, 148, angle, text, 3);
     const char* steps[] = {"-10", "-1", "+1", "+10"};
     const char* presets[] = {"0", "90", "180", "270"};
     for (int i = 0; i < 4; ++i) {
       drawButton(100 + i * 72, 200, 64, 42, steps[i], green, text);
       drawButton(100 + i * 72, 256, 64, 42, presets[i], green, text);
     }
-    drawButton(177, 322, 126, 32, "RETOUR", green, text);
+    drawButton(166, bottomY, halfW, bottomH, "RETOUR", green, text);
     return;
   }
   if (appView == AppView::Settings && preferencesOpen) {
-    fillRoundRect(72, 96, 336, 276, 22, rgb565(8, 20, 24));
-    drawRoundRect(72, 96, 336, 276, 22, green);
-    drawTextCentered(240, 120, "PREFERENCES", green, 2);
+    drawPanelFrame("PRÉFÉRENCES");
     char rotation[20];
-    snprintf(rotation, sizeof(rotation), "ROTATION %d", screenRotation);
-    const char* labels[] = {maleVoice.load() ? "VOIX HOMME" : "VOIX FEMME", jokeMode == 3 ? "GAGS COCHONS" : jokeMode == 2 ? "GAGS TRASH" : jokeMode == 1 ? "GAGS MODERES" : "GAGS DOUX",
+    snprintf(rotation, sizeof(rotation), "ROTATION %d°", screenRotation);
+    const char* labels[] = {maleVoice.load() ? "VOIX HOMME" : "VOIX FEMME", jokeMode == 3 ? "GAGS COCHONS" : jokeMode == 2 ? "GAGS TRASH" : jokeMode == 1 ? "GAGS MODÉRÉS" : "GAGS DOUX",
                             openAssistant.load() ? "IA LIBRE" : "IA AVIATION", autoNav.load() ? "BARRE AUTO" : "BARRE FIXE",
-                            vaudNumbers.load() ? "VAUDOIS" : "FRANCAIS", rotation,
-                            autoSleep.load() ? "VEILLE 5 MIN" : "SANS VEILLE", "PROPRIETAIRE"};
-    for (int i = 0; i < 8; ++i) drawButton(100 + i % 2 * 144, 150 + i / 2 * 43, 136, 36, labels[i], green, text);
-    drawButton(177, 328, 126, 33, "RETOUR", green, text);
+                            vaudNumbers.load() ? "VAUDOIS" : "FRANÇAIS", rotation,
+                            autoSleep.load() ? "VEILLE 5 MIN" : "SANS VEILLE", "PROPRIÉTAIRE"};
+    for (int i = 0; i < 8; ++i) drawButton(i % 2 ? rightX : leftX, 134 + i / 2 * 49, halfW, 42, labels[i], green, text);
+    drawButton(166, bottomY, halfW, bottomH, "RETOUR", green, text);
     return;
   }
-  blendRoundRect(72, 96, 336, 276, 22, rgb565(0, 10, 9), 232);
-  drawRoundRect(72, 96, 336, 276, 22, rgb565(62, 176, 98));
   if (appView == AppView::Settings) {
     if (infoOpen) {
-      drawTextCentered(240, 120, "INFO", green, 2);
-      drawTextCentered(240, 158, "Cree par Romain Jeanneret", text, 1);
+      drawPanelFrame("INFO");
+      drawTextCentered(240, 144, "Créé par Romain Jeanneret", text, 1);
       if (ownerName[0]) {
-        drawTextCentered(240, 188, "Proprietaire", green, 0);
-        drawTextCentered(240, 202, ownerName, text, 1);
+        drawTextCentered(240, 178, "Propriétaire", green, 1);
+        drawTextCentered(240, 197, ownerName, text, 2);
       }
-      drawTextCentered(240, 238, "Carte (c) OpenStreetMap", text, 1);
-      drawTextCentered(240, 260, "openstreetmap.org/copyright", text, 0);
-      drawTextCentered(240, 282, "Meteo Open-Meteo.com", text, 1);
-      drawButton(177, 328, 126, 33, "RETOUR", green, text);
+      drawTextCentered(240, 240, "Carte © OpenStreetMap", text, 1);
+      drawTextCentered(240, 259, "openstreetmap.org/copyright", text, 0);
+      drawTextCentered(240, 284, "Météo Open-Meteo.com", text, 1);
+      drawTextCentered(240, 309, WiFi.status() == WL_CONNECTED ? activeWifiSsid() : "Wi-Fi hors ligne", green, 1);
+      drawButton(166, bottomY, halfW, bottomH, "RETOUR", green, text);
       return;
     }
     if (wifiOpen) {
-      drawTextCentered(240, 120, "CONFIG. WI-FI", green, 2);
-      drawTextCentered(240, 156, WiFi.status() == WL_CONNECTED ? activeWifiSsid() : "WIFI HORS LIGNE", text, 1);
-      if (setupPortalActive && setupApStarted) {
-        drawTextCentered(240, 188, "REJOINS CE RESEAU", green, 0);
-        drawTextCentered(240, 204, "FlightDesk-Setup", text, 1);
-        drawTextCentered(240, 232, "MOT DE PASSE", green, 0);
-        drawTextCentered(240, 248, setupApPassword, text, 1);
-        drawTextCentered(240, 282, "http://192.168.4.1", text, 1);
+      const bool joined = WiFi.softAPgetStationNum() > 0;
+      drawPanelFrame("WI-FI ET IA");
+      if (!setupPortalActive || !setupApStarted) {
+        drawTextCentered(240, 220, "POINT D'ACCÈS INDISPONIBLE", text, 1);
+      } else if (wifiReconnectAtMs || wifiTrialStartedMs) {
+        drawTextCentered(240, 220, "CONNEXION EN COURS...", text, 1);
       } else {
-        drawTextCentered(240, 220, "AP INDISPONIBLE", text, 1);
+        // Premier code : rejoindre le reseau de la carte. Une fois rejoint : ouvrir la page.
+        const String code = joined ? String("http://192.168.4.1")
+                                   : String("WIFI:T:WPA;S:FlightDesk-Setup;P:") + setupApPassword + ";;";
+        drawQrCode(240, 212, 172, code.c_str());
+        drawTextCentered(240, 302, joined ? "2. Scanne pour ouvrir le réglage" : "1. Scanne pour rejoindre la carte", green, 1);
+        char manual[48];
+        snprintf(manual, sizeof(manual), "FlightDesk-Setup   %s", setupApPassword);
+        drawTextCentered(240, 320, joined ? "http://192.168.4.1" : manual, text, 1);
       }
-      drawButton(177, 328, 126, 33, "RETOUR", green, text);
+      drawButton(166, 344, halfW, 35, "RETOUR", green, text);
       return;
     }
-    drawTextCentered(240, 112, "REGLAGES", green, 2);
-    drawButton(100, 142, 136, 31, "INFO", green, text);
-    drawButton(244, 142, 136, 31, "PREFS", green, text);
+    drawPanelFrame("RÉGLAGES");
+    drawButton(leftX, 130, halfW, 37, "INFO", green, text);
+    drawButton(rightX, 130, halfW, 37, "PRÉFS", green, text);
     char npa[16];
     snprintf(npa, sizeof(npa), "NPA %s", currentPostal);
-    drawButton(154, 178, 172, 31, npa, green, text);
+    drawButton(leftX, 172, halfW, 37, npa, green, text);
+    drawButton(rightX, 172, halfW, 37, "WI-FI ET IA", green, text);
     constexpr int ranges[] = {20, 50, 100, 250};
     for (int i = 0; i < 4; ++i) {
-      const int x = 100 + i * 72;
+      const int x = 88 + i * 78;
       const bool active = radarRangeKm == ranges[i];
-      fillRoundRect(x, 214, 64, 33, 11, active ? rgb565(19, 63, 30) : rgb565(14, 19, 16));
-      drawRoundRect(x, 214, 64, 33, 11, active ? green : rgb565(55, 75, 58));
-      char range[8];
-      snprintf(range, sizeof(range), "%d", ranges[i]);
-      drawTextCentered(x + 32, 225, range, active ? green : text, 1);
+      fillRoundRect(x, 214, 70, 37, 11, active ? rgb565(19, 63, 30) : rgb565(14, 19, 16));
+      drawRoundRect(x, 214, 70, 37, 11, active ? green : rgb565(55, 75, 58));
+      char range[12];
+      snprintf(range, sizeof(range), "%d km", ranges[i]);
+      drawTextCentered(x + 35, 226, range, active ? green : text, 1);
     }
     char level[24];
     for (int i = 0; i < 2; ++i) {
-      const int y = 253 + i * 36;
-      snprintf(level, sizeof(level), i ? "VOLUME %u %%" : "LUMINOSITE %u %%", i ? audioVolume() : backlightPercent);
-      drawTextCentered(240, y + 10, level, text, 1);
-      drawButton(100, y, 47, 31, "-", green, text);
-      drawButton(333, y, 47, 31, "+", green, text);
+      const int y = 256 + i * 42;
+      snprintf(level, sizeof(level), i ? "VOLUME %u %%" : "LUMINOSITÉ %u %%", i ? audioVolume() : backlightPercent);
+      drawTextCentered(240, y + 12, level, text, 1);
+      drawButton(88, y, 62, 37, "-", green, text);
+      drawButton(330, y, 62, 37, "+", green, text);
     }
-    drawButton(100, 326, 136, 31, "WI-FI", green, text);
-    drawButton(244, 326, 136, 31, "FERMER", green, text);
+    drawButton(166, bottomY, halfW, bottomH, "FERMER", green, text);
     return;
   }
 
   if (appView == AppView::Joke) {
-    drawTextCentered(240, 120, "GAG", green, 2);
-    drawTextCentered(240, 152, jokeStatus, green, 1);
-    if (jokeAnswer[0]) jokeMaxScroll = drawWrappedText(100, 183, 280, 6, jokeAnswer, text, jokeScroll);
+    constexpr const char* levels[] = {"GAG · DOUX", "GAG · MODÉRÉ", "GAG · TRASH", "GAG · COCHON"};
+    drawPanelFrame(levels[jokeMode.load()]);
+    drawTextCentered(240, 132, jokeStatus, green, 1);
+    if (jokeAnswer[0]) jokeMaxScroll = drawWrappedText(88, 164, 304, 8, jokeAnswer, text, jokeScroll);
     else if (jokeRequested || jokeInProgress) drawTextCentered(240, 220, "Recherche en cours...", text, 1);
-    drawButton(89, 304, 147, 34, "ENCORE", green, text);
-    drawButton(244, 304, 147, 34, "RETOUR", green, text);
+    drawButton(leftX, bottomY, halfW, bottomH, "ENCORE", green, text);
+    drawButton(rightX, bottomY, halfW, bottomH, "RETOUR", green, text);
     return;
   }
 
   if (appView == AppView::Weather) {
-    drawTextCentered(240, 112, "METEO", green, 2);
+    drawPanelFrame("MÉTÉO");
     if (weatherCode >= 0) {
-      char line[48];
-      snprintf(line, sizeof(line), "%.0f C", weatherTemperatureC);
-      drawTextCentered(240, 143, line, green, 2);
-      drawTextCentered(240, 171, weatherCodeLabel(weatherCode), text, 1);
-      snprintf(line, sizeof(line), "HUM %d %%   VENT %.0f KM/H", weatherHumidity, weatherWindKmh);
-      drawTextCentered(240, 191, line, text, 0);
-      drawText(91, 213, "DATE", green, 0);
-      drawText(138, 213, "PREVISIONS", green, 0);
-      drawText(272, 213, "MAX/MIN", green, 0);
-      drawText(355, 213, "PLUIE", green, 0);
-      if (weatherForecastCount == 0) {
-        drawTextCentered(240, 246, "PREVISIONS INDISPONIBLES", text, 0);
+      char line[64];
+      snprintf(line, sizeof(line), "%.0f °C", weatherTemperatureC);
+      drawTextCentered(240, 126, line, text, 3);
+      drawTextCentered(240, 162, weatherCodeLabel(weatherCode), green, 1);
+      snprintf(line, sizeof(line), "Humidité %d %%    Vent %.0f km/h", weatherHumidity, weatherWindKmh);
+      drawTextCentered(240, 183, line, text, 1);
+      drawLine(88, 209, 392, 209, rgb565(55, 95, 88));
+      if (weatherForecastCount == 0) drawTextCentered(240, 260, "PRÉVISIONS INDISPONIBLES", text, 1);
+      else {
+        drawText(268, 216, "MAX / MIN", green, 0);
+        drawText(354, 216, "PLUIE", green, 0);
       }
       for (int i = 0; i < weatherForecastCount; ++i) {
         const WeatherForecastDay& day = weatherForecast[i];
-        const int y = 237 + i * 19;
-        drawText(91, y, day.date, green, 0);
-        drawText(138, y, weatherCodeLabel(day.code), text, 0);
-        snprintf(line, sizeof(line), "%.0f/%.0f C", day.highC, day.lowC);
-        drawText(272, y, line, text, 0);
-        snprintf(line, sizeof(line), "%d%%", day.rainPercent);
-        drawText(355, y, line, green, 0);
+        const int y = 236 + i * 31;
+        drawText(88, y, day.date, green, 1);
+        drawText(158, y, weatherCodeLabel(day.code), text, 1);
+        snprintf(line, sizeof(line), "%.0f° / %.0f°", day.highC, day.lowC);
+        drawText(268, y, line, text, 1);
+        snprintf(line, sizeof(line), "%d %%", day.rainPercent);
+        drawText(354, y, line, green, 1);
       }
     } else {
-      drawTextCentered(240, 201, weatherStatus, text, 1);
+      drawTextCentered(240, 220, weatherStatus, text, 1);
     }
-    drawButton(87, 304, 102, 34, "MAJ", green, text);
-    drawListen(195, 304, green, text);
-    drawButton(291, 304, 100, 34, "RETOUR", green, text);
+    drawButton(leftX, bottomY, halfW, bottomH, "MAJ", green, text);
+    drawButton(rightX, bottomY, halfW, bottomH, "RETOUR", green, text);
     return;
   }
 
-  drawTextCentered(240, 112, "ASSISTANT IA", green, 2);
-  drawTextCentered(240, 140, assistantStatus[0] ? assistantStatus : geminiStatus, text, 1);
+  drawPanelFrame("ASSISTANT IA");
+  const bool heard = capturing && audioSpeechHeard();
+  const bool thinking = assistantBusy() && !capturing;
+  const char* state = heard ? "JE T'ÉCOUTE" : capturing ? "PARLE, JE T'ÉCOUTE" : thinking ? "JE RÉFLÉCHIS..." :
+                      playing ? "JE PARLE" : speechBusy() ? "JE PRÉPARE MA VOIX..." : assistantStatus;
+  const uint16_t stateColor = capturing ? rgb565(255, 166, 55) : thinking ? rgb565(201, 143, 255) :
+                              playing ? rgb565(66, 193, 255) : speechBusy() ? rgb565(201, 143, 255) : text;
+  drawTextCentered(240, 134, state, stateColor, 1);
   if (assistantAnswer[0]) {
-    assistantMaxScroll = drawWrappedText(98, 170, 284, 6, assistantAnswer, text, assistantScroll);
-  } else if (setupPortalActive) {
-    drawTextCentered(240, 198, setupApStarted ? "FlightDesk-Setup  192.168.4.1/ai" : "AP INDISPONIBLE", text, 1);
-    if (setupApStarted) drawTextCentered(240, 221, setupApPassword, green, 1);
-    if (WiFi.status() == WL_CONNECTED) {
-      const String url = WiFi.localIP().toString() + "/ai";
-      drawTextCentered(240, 244, url.c_str(), text, 1);
-    }
+    assistantMaxScroll = drawWrappedText(88, 164, 304, 8, assistantAnswer, text, assistantScroll);
+    if (audioReady()) drawMicrophone(leftX, bottomY, green, text, halfW, bottomH);
+    else drawButton(leftX, bottomY, halfW, bottomH, "ÉCRIRE", green, text);  // secours sans micro
+    drawButton(rightX, bottomY, halfW, bottomH, "RETOUR", green, text);
+    return;
   }
-  drawButton(94, 319, 108, 34, "CONFIG", green, text);
-  if (audioReady()) drawMicrophone(213, 319, green, text);
-  else drawButton(208, 319, 64, 34, "ECRIRE", green, text);  // secours sans micro
-  drawButton(278, 319, 108, 34, "RETOUR", green, text);
+  if (audioReady()) {
+    fillCircle(240, 242, 58, rgb565(12, 30, 32));
+    drawCircle(240, 242, 58, stateColor);
+    drawCircle(240, 242, 59, stateColor);
+    if (capturing || playing) drawCircle(240, 242, 62 + millis() / 90 % 12, stateColor);
+    fillRoundRect(227, 202, 27, 48, 13, stateColor);
+    drawThickLine(216, 232, 216, 246, stateColor);
+    drawThickLine(264, 232, 264, 246, stateColor);
+    drawThickLine(216, 246, 229, 260, stateColor);
+    drawThickLine(264, 246, 251, 260, stateColor);
+    drawThickLine(229, 260, 251, 260, stateColor);
+    drawThickLine(240, 260, 240, 274, stateColor);
+    drawThickLine(226, 274, 254, 274, stateColor);
+  } else {
+    drawButton(166, 224, halfW, bottomH, "ÉCRIRE", green, text);
+  }
+  drawButton(166, bottomY, halfW, bottomH, "RETOUR", green, text);
 }
 
 void drawButton(int x, int y, int w, int h, const char* label, uint16_t border, uint16_t text) {
@@ -2518,16 +2624,17 @@ void drawAircraftPopup(uint16_t green, uint16_t text, uint16_t panel) {
   snprintf(line, sizeof(line), "%d km    %d m", planeDistanceKm(selectedPlane), planeAltitudeM(selectedPlane));
   drawText(80, 207, line, text, 1);
   const int speed = planeSpeedKmh(selectedPlane);
-  if (speed >= 0) snprintf(line, sizeof(line), "%d km/h    %d deg", speed, (planeHeading(selectedPlane) + 450) % 360);
-  else snprintf(line, sizeof(line), "-- km/h    %d deg", (planeHeading(selectedPlane) + 450) % 360);
+  if (speed >= 0) snprintf(line, sizeof(line), "%d km/h    %d°", speed, (planeHeading(selectedPlane) + 450) % 360);
+  else snprintf(line, sizeof(line), "-- km/h    %d°", (planeHeading(selectedPlane) + 450) % 360);
   drawText(80, 229, line, text, 1);
-  snprintf(line, sizeof(line), "DEP  %.23s", details && details->departure[0] ? details->departure : "--");
-  drawText(80, 255, line, text, 1);
-  snprintf(line, sizeof(line), "ARR  %.23s", details && details->arrival[0] ? details->arrival : "--");
-  drawText(80, 276, line, text, 1);
-  if (details && !details->departure[0] && !details->arrival[0]) {
-    snprintf(line, sizeof(line), "%.28s", planeRoute(selectedPlane));
-    drawText(80, 296, line, text, 0);
+  const bool routeKnown = details && (details->departure[0] || details->arrival[0]);
+  if (routeKnown) {
+    drawText(80, 258, "DÉP", green, 1);
+    drawText(118, 258, details->departure[0] ? details->departure : "--", text, 1);
+    drawText(80, 280, "ARR", green, 1);
+    drawText(118, 280, details->arrival[0] ? details->arrival : "--", text, 1);
+  } else {
+    drawText(80, 268, details && !details->enriched ? "Recherche du trajet..." : "Trajet inconnu", text, 1);
   }
 
   fillRoundRect(286, 215, kPhotoW, kPhotoH, 8, rgb565(15, 31, 35));
@@ -2549,7 +2656,7 @@ void drawAircraftPopup(uint16_t green, uint16_t text, uint16_t panel) {
   }
   if (audioReady()) drawMicrophone(210, 316, green, text);
   else drawButton(210, 316, 54, 34, "IA", green, text);
-  drawButton(286, 319, 106, 29, "DETAILS", green, text);
+  drawButton(286, 319, 106, 29, "DÉTAILS", green, text);
   drawButton(371, 140, 36, 36, "X", green, text);
 }
 
@@ -2570,7 +2677,7 @@ void drawEnlargedPhoto(uint16_t green, uint16_t text) {
 void drawAircraftAnecdote(uint16_t green, uint16_t text) {
   blendRoundRect(48, 82, 384, 316, 20, rgb565(0, 10, 9), 243);
   drawRoundRect(48, 82, 384, 316, 20, green);
-  drawText(76, 104, "DETAILS", green, 2);
+  drawText(76, 104, "DÉTAILS", green, 2);
   drawText(76, 132, anecdoteCallsign, text, 1);
   drawText(76, 158, anecdoteStatus, green, 1);
   if (anecdoteAnswer[0]) anecdoteMaxScroll = drawWrappedText(76, 183, 328, 9, anecdoteAnswer, text, anecdoteScroll);
@@ -2583,7 +2690,7 @@ void drawAircraftAnecdote(uint16_t green, uint16_t text) {
 }
 
 void drawScreenNav(uint16_t green, uint16_t text, uint16_t panel) {
-  const char* labels[] = {"HOME", "REGL", "IA", "GAG", "METEO"};
+  const char* labels[] = {"HOME", "RÉGL", "IA", "GAG", "MÉTÉO"};
   constexpr int width = 68;
   constexpr int height = 32;
   constexpr int gap = 4;
@@ -2945,11 +3052,11 @@ void drawRadarFrame() {
     else if (visibleAircraftCount() == 0) drawTextCentered(240, 325, "AUCUN AVION", text, 1);
   }
 
-  if (capturing || speechBusy() || (voiceNotice[0] && int32_t(noticeUntil - millis()) > 0)) {
+  if ((appView != AppView::Assistant && (capturing || speechBusy())) || (voiceNotice[0] && int32_t(noticeUntil - millis()) > 0)) {
     const uint16_t color = capturing ? rgb565(255, 166, 55) :
                            playing ? rgb565(66, 193, 255) : rgb565(201, 143, 255);
-    drawButton(156, 44, 168, 30, capturing ? "ECOUTE" : playing ? "LECTURE" :
-               speechBusy() ? "PREPARATION" : voiceNotice, color, text);
+    drawButton(156, 44, 168, 30, voiceNotice[0] ? voiceNotice : capturing ? "ÉCOUTE" : playing ? "LECTURE" :
+               speechBusy() ? "PRÉPARATION" : voiceNotice, color, text);
   }
   if (!gt911Ok && millis() < touchMarkerUntilMs) {
     drawCircle(lastTouchX, lastTouchY, 16, rgb565(120, 255, 130));
@@ -3022,20 +3129,13 @@ void drawBootCredit() {
   const uint16_t title = rgb565(156, 238, 205);
   const uint16_t text = rgb565(238, 244, 239);
   drawTextCentered(240, 180, "FLIGHTDESK", title, 3);
-  drawTextCentered(240, 286, "(c) OpenStreetMap", title, 1);
+  drawTextCentered(240, 286, "© OpenStreetMap", title, 1);
   if (ownerName[0]) {
     char owner[48];
-    snprintf(owner, sizeof(owner), "Proprietaire : %s", ownerName);
+    snprintf(owner, sizeof(owner), "Propriétaire : %s", ownerName);
     drawTextCentered(240, 322, owner, text, 1);
   }
-  const char* credit = "Cree par Romain Jeanneret";
-  const int x = 240 - textWidth(credit, 2) / 2;
-  drawText(x, 246, credit, text, 2);
-  for (const char* prefix : {"Cr", "Cre"}) {
-    const int e = x + textWidth(prefix, 2) + textWidth("e", 2) / 2;
-    drawLine(e - 2, 246, e + 1, 243, text);
-    drawLine(e - 2, 247, e + 1, 244, text);
-  }
+  drawTextCentered(240, 244, "Créé par Romain Jeanneret", text, 2);
   presentFrame();
 }
 
@@ -3288,14 +3388,14 @@ void testGeminiConnection() {
   geminiTlsOk = false;
   lastGeminiHttpCode = 0;
   if (WiFi.status() != WL_CONNECTED) {
-    copyClean(geminiStatus, sizeof(geminiStatus), "WIFI HORS LIGNE", "");
+    copyFrenchForScreen(geminiStatus, sizeof(geminiStatus), "WIFI HORS LIGNE");
     return;
   }
   configTime(0, 0, "pool.ntp.org", "time.google.com");
   const uint32_t started = millis();
   while (time(nullptr) < 1700000000 && millis() - started < 12000) delay(250);
   if (time(nullptr) < 1700000000) {
-    copyClean(geminiStatus, sizeof(geminiStatus), "HORLOGE INDISPONIBLE", "");
+    copyFrenchForScreen(geminiStatus, sizeof(geminiStatus), "HORLOGE INDISPONIBLE");
     return;
   }
 
@@ -3310,7 +3410,7 @@ void testGeminiConnection() {
       ? "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent"
       : "https://generativelanguage.googleapis.com/v1beta/models";
   if (!http.begin(client, url)) {
-    copyClean(geminiStatus, sizeof(geminiStatus), "CONNEXION IMPOSSIBLE", "");
+    copyFrenchForScreen(geminiStatus, sizeof(geminiStatus), "CONNEXION IMPOSSIBLE");
     return;
   }
   int code;
@@ -3324,25 +3424,25 @@ void testGeminiConnection() {
   lastGeminiHttpCode = code;
   geminiTlsOk = code > 0;
   if (!hasKey) {
-    copyClean(geminiStatus, sizeof(geminiStatus),
-              geminiTlsOk ? "RESEAU OK - CLE ABSENTE" : "TLS OU RESEAU KO", "");
+    copyFrenchForScreen(geminiStatus, sizeof(geminiStatus),
+              geminiTlsOk ? "RÉSEAU OK - CLÉ ABSENTE" : "TLS OU RÉSEAU KO");
   } else if (code == HTTP_CODE_OK) {
     JsonDocument doc;
     const String response = http.getString();
     const DeserializationError error = deserializeJson(doc, response);
     const char* answer = doc["candidates"][0]["content"]["parts"][0]["text"] | "";
-    copyClean(geminiStatus, sizeof(geminiStatus),
-              !error && answer[0] ? "CONNEXION GEMINI OK" : "REPONSE GEMINI VIDE", "");
+    copyFrenchForScreen(geminiStatus, sizeof(geminiStatus),
+              !error && answer[0] ? "CONNEXION GEMINI OK" : "RÉPONSE GEMINI VIDE");
   } else if (code == 400 || code == 401 || code == 403) {
-    copyClean(geminiStatus, sizeof(geminiStatus), "CLE REFUSEE", "");
+    copyFrenchForScreen(geminiStatus, sizeof(geminiStatus), "CLÉ REFUSÉE");
   } else if (code == 402) {
-    copyClean(geminiStatus, sizeof(geminiStatus), "CREDIT GEMINI EPUISE", "");
+    copyFrenchForScreen(geminiStatus, sizeof(geminiStatus), "CRÉDIT GEMINI ÉPUISÉ");
   } else if (code == 404) {
-    copyClean(geminiStatus, sizeof(geminiStatus), "MODELE INDISPONIBLE", "");
+    copyFrenchForScreen(geminiStatus, sizeof(geminiStatus), "MODÈLE INDISPONIBLE");
   } else if (code == 429) {
-    copyClean(geminiStatus, sizeof(geminiStatus), "QUOTA DEPASSE", "");
+    copyFrenchForScreen(geminiStatus, sizeof(geminiStatus), "QUOTA DÉPASSÉ");
   } else {
-    copyClean(geminiStatus, sizeof(geminiStatus), "SERVICE INDISPONIBLE", "");
+    copyFrenchForScreen(geminiStatus, sizeof(geminiStatus), "SERVICE INDISPONIBLE");
   }
   http.end();
   Serial.printf("[GEMINI] test HTTP=%d tls=%d status=%s\n", code, geminiTlsOk, geminiStatus);
@@ -3350,12 +3450,20 @@ void testGeminiConnection() {
 
 void requestGeminiTest() {
   if (geminiTestRequested || geminiTestInProgress) return;
-  copyClean(geminiStatus, sizeof(geminiStatus), "TEST EN COURS", "");
+  copyFrenchForScreen(geminiStatus, sizeof(geminiStatus), "TEST EN COURS");
   geminiTestRequested = true;
 }
 
 void copyFrenchForScreen(char* dst, size_t capacity, const char* src) {
   strlcpy(dst, toDisplayText(src ? src : "").c_str(), capacity);
+  // Retire un dernier caractere accentue coupe en deux.
+  size_t length = strlen(dst), start = length;
+  while (start && (dst[start - 1] & 0xC0) == 0x80) --start;
+  if (start && (dst[start - 1] & 0xC0) == 0xC0) {
+    const uint8_t lead = dst[start - 1];
+    const size_t need = lead >= 0xF0 ? 4 : lead >= 0xE0 ? 3 : 2;
+    if (length - (start - 1) < need) dst[start - 1] = '\0';
+  }
 }
 
 bool speechWordChar(char c) {
@@ -3628,7 +3736,7 @@ void requestSelectedAnecdote() {
   copyClean(anecdoteCallsign, sizeof(anecdoteCallsign), request.callsign, "VOL");
   anecdoteAnswer[0] = '\0';
   previousAnecdote[0] = '\0';
-  copyClean(anecdoteStatus, sizeof(anecdoteStatus), "GEMINI REFLECHIT...", "");
+  copyFrenchForScreen(anecdoteStatus, sizeof(anecdoteStatus), "GEMINI RÉFLÉCHIT...");
   lastAnecdoteHttpCode = 0;
   anecdoteOpen = true;
   anecdoteRequested = true;
@@ -3642,18 +3750,18 @@ void requestMoreAnecdotes() {
   speakDetail = true;
   copyClean(previousAnecdote, sizeof(previousAnecdote), anecdoteAnswer, "");
   anecdoteAnswer[0] = '\0';
-  copyClean(anecdoteStatus, sizeof(anecdoteStatus), "GEMINI REFLECHIT...", "");
+  copyFrenchForScreen(anecdoteStatus, sizeof(anecdoteStatus), "GEMINI RÉFLÉCHIT...");
   lastAnecdoteHttpCode = 0;
   anecdoteRequested = true;
 }
 
 void fetchAircraftAnecdote(const AnecdoteRequest& plane) {
   if (!storedGeminiKey[0]) {
-    copyClean(anecdoteStatus, sizeof(anecdoteStatus), "CLE GEMINI ABSENTE", "");
+    copyFrenchForScreen(anecdoteStatus, sizeof(anecdoteStatus), "CLÉ GEMINI ABSENTE");
     return;
   }
   if (WiFi.status() != WL_CONNECTED) {
-    copyClean(anecdoteStatus, sizeof(anecdoteStatus), "WIFI HORS LIGNE", "");
+    copyFrenchForScreen(anecdoteStatus, sizeof(anecdoteStatus), "WIFI HORS LIGNE");
     return;
   }
   if (time(nullptr) < 1700000000) {
@@ -3661,7 +3769,7 @@ void fetchAircraftAnecdote(const AnecdoteRequest& plane) {
     const uint32_t started = millis();
     while (time(nullptr) < 1700000000 && millis() - started < 12000) delay(250);
     if (time(nullptr) < 1700000000) {
-      copyClean(anecdoteStatus, sizeof(anecdoteStatus), "HORLOGE INDISPONIBLE", "");
+      copyFrenchForScreen(anecdoteStatus, sizeof(anecdoteStatus), "HORLOGE INDISPONIBLE");
       return;
     }
   }
@@ -3694,7 +3802,7 @@ void fetchAircraftAnecdote(const AnecdoteRequest& plane) {
   http.setConnectTimeout(5000);
   http.setTimeout(18000);
   if (!http.begin(client, "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent")) {
-    copyClean(anecdoteStatus, sizeof(anecdoteStatus), "CONNEXION IMPOSSIBLE", "");
+    copyFrenchForScreen(anecdoteStatus, sizeof(anecdoteStatus), "CONNEXION IMPOSSIBLE");
     return;
   }
   http.addHeader("Content-Type", "application/json");
@@ -3716,18 +3824,18 @@ void fetchAircraftAnecdote(const AnecdoteRequest& plane) {
     if (answer.length()) {
       spokenDetail = answer;
       copyFrenchForScreen(anecdoteAnswer, sizeof(anecdoteAnswer), answer.c_str());
-      copyClean(anecdoteStatus, sizeof(anecdoteStatus), "ANECDOTES GEMINI", "");
+      copyFrenchForScreen(anecdoteStatus, sizeof(anecdoteStatus), "ANECDOTES GEMINI");
     } else {
-      copyClean(anecdoteStatus, sizeof(anecdoteStatus), "REPONSE GEMINI VIDE", "");
+      copyFrenchForScreen(anecdoteStatus, sizeof(anecdoteStatus), "RÉPONSE GEMINI VIDE");
     }
   } else if (code == 402) {
-    copyClean(anecdoteStatus, sizeof(anecdoteStatus), "CREDIT GEMINI EPUISE", "");
+    copyFrenchForScreen(anecdoteStatus, sizeof(anecdoteStatus), "CRÉDIT GEMINI ÉPUISÉ");
   } else if (code == 429) {
-    copyClean(anecdoteStatus, sizeof(anecdoteStatus), "QUOTA GEMINI DEPASSE", "");
+    copyFrenchForScreen(anecdoteStatus, sizeof(anecdoteStatus), "QUOTA GEMINI DÉPASSÉ");
   } else if (code == 400 || code == 401 || code == 403) {
-    copyClean(anecdoteStatus, sizeof(anecdoteStatus), "REQUETE GEMINI REFUSEE", "");
+    copyFrenchForScreen(anecdoteStatus, sizeof(anecdoteStatus), "REQUÊTE GEMINI REFUSÉE");
   } else {
-    copyClean(anecdoteStatus, sizeof(anecdoteStatus), "GEMINI INDISPONIBLE", "");
+    copyFrenchForScreen(anecdoteStatus, sizeof(anecdoteStatus), "GEMINI INDISPONIBLE");
   }
   http.end();
   Serial.printf("[GEMINI] anecdote HTTP=%d status=%s\n", code, anecdoteStatus);
@@ -3740,7 +3848,7 @@ void requestJoke() {
   jokeScroll = 0;
   jokeMaxScroll = 0;
   jokeAnswer[0] = '\0';
-  copyClean(jokeStatus, sizeof(jokeStatus), "GEMINI CHERCHE UN GAG...", "");
+  copyFrenchForScreen(jokeStatus, sizeof(jokeStatus), "GEMINI CHERCHE UN GAG...");
   lastJokeHttpCode = 0;
   jokeRequested = true;
 }
@@ -3805,7 +3913,7 @@ void fallbackJoke() {
 
 void fetchJoke() {
   if (!storedGeminiKey[0] || WiFi.status() != WL_CONNECTED) {
-    copyClean(jokeStatus, sizeof(jokeStatus), storedGeminiKey[0] ? "WIFI HORS LIGNE" : "CLE GEMINI ABSENTE", "");
+    copyFrenchForScreen(jokeStatus, sizeof(jokeStatus), storedGeminiKey[0] ? "WIFI HORS LIGNE" : "CLÉ GEMINI ABSENTE");
     return;
   }
   if (time(nullptr) < 1700000000) {
@@ -3813,7 +3921,7 @@ void fetchJoke() {
     const uint32_t started = millis();
     while (time(nullptr) < 1700000000 && millis() - started < 12000) delay(250);
     if (time(nullptr) < 1700000000) {
-      copyClean(jokeStatus, sizeof(jokeStatus), "HORLOGE INDISPONIBLE", "");
+      copyFrenchForScreen(jokeStatus, sizeof(jokeStatus), "HORLOGE INDISPONIBLE");
       return;
     }
   }
@@ -3858,7 +3966,7 @@ void fetchJoke() {
     http.setConnectTimeout(5000);
     http.setTimeout(18000);
     if (!http.begin(client, "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent")) {
-      copyClean(jokeStatus, sizeof(jokeStatus), "CONNEXION IMPOSSIBLE", "");
+      copyFrenchForScreen(jokeStatus, sizeof(jokeStatus), "CONNEXION IMPOSSIBLE");
       return;
     }
     http.addHeader("Content-Type", "application/json");
@@ -3875,24 +3983,24 @@ void fetchJoke() {
       }
       if (jokeAnswer[0] && !jokeWasShown(jokeAnswer)) {
         rememberJoke(jokeAnswer);
-        copyClean(jokeStatus, sizeof(jokeStatus), "GAG GEMINI", "");
+        copyFrenchForScreen(jokeStatus, sizeof(jokeStatus), "GAG GEMINI");
         http.end();
         break;
       }
       const bool duplicate = jokeAnswer[0];
       jokeAnswer[0] = '\0';
-      copyClean(jokeStatus, sizeof(jokeStatus), duplicate ? "GAG DEJA ENTENDU" : "REPONSE VIDE", "");
+      copyFrenchForScreen(jokeStatus, sizeof(jokeStatus), duplicate ? "GAG DÉJÀ ENTENDU" : "RÉPONSE VIDE");
       if (duplicate && attempt == 0) {
         prompt += "\nLa derniere tentative etait encore un doublon. Trouve une autre chute.";
         http.end();
         continue;
       }
     } else if (code == 402) {
-      copyClean(jokeStatus, sizeof(jokeStatus), "CREDIT GEMINI EPUISE", "");
+      copyFrenchForScreen(jokeStatus, sizeof(jokeStatus), "CRÉDIT GEMINI ÉPUISÉ");
     } else if (code == 429) {
-      copyClean(jokeStatus, sizeof(jokeStatus), "QUOTA GEMINI DEPASSE", "");
+      copyFrenchForScreen(jokeStatus, sizeof(jokeStatus), "QUOTA GEMINI DÉPASSÉ");
     } else {
-      copyClean(jokeStatus, sizeof(jokeStatus), "GEMINI INDISPONIBLE", "");
+      copyFrenchForScreen(jokeStatus, sizeof(jokeStatus), "GEMINI INDISPONIBLE");
     }
     http.end();
     break;
@@ -3907,14 +4015,15 @@ void requestWeather() {
   weatherCode = -1;
   cancelVoice();
   weatherForecastCount = 0;
-  copyClean(weatherStatus, sizeof(weatherStatus), "CHARGEMENT METEO...", "");
+  copyFrenchForScreen(weatherStatus, sizeof(weatherStatus), "CHARGEMENT MÉTÉO...");
   lastWeatherHttpCode = 0;
+  speakWeather = true;
   weatherRequested = true;
 }
 
 void fetchWeather(double lat, double lon) {
   if (WiFi.status() != WL_CONNECTED) {
-    copyClean(weatherStatus, sizeof(weatherStatus), "WIFI HORS LIGNE", "");
+    copyFrenchForScreen(weatherStatus, sizeof(weatherStatus), "WIFI HORS LIGNE");
     return;
   }
   char url[360];
@@ -3928,7 +4037,7 @@ void fetchWeather(double lat, double lon) {
   http.setConnectTimeout(5000);
   http.setTimeout(12000);
   if (!http.begin(client, url)) {
-    copyClean(weatherStatus, sizeof(weatherStatus), "CONNEXION IMPOSSIBLE", "");
+    copyFrenchForScreen(weatherStatus, sizeof(weatherStatus), "CONNEXION IMPOSSIBLE");
     return;
   }
   const int code = http.GET();
@@ -3957,19 +4066,26 @@ void fetchWeather(double lat, double lon) {
           if (strlen(isoDate) != 10 || codes[i].isNull() || highs[i].isNull() ||
               lows[i].isNull() || rain[i].isNull()) break;
           WeatherForecastDay& day = weatherForecast[weatherForecastCount++];
-          snprintf(day.date, sizeof(day.date), "%.2s/%.2s", isoDate + 8, isoDate + 5);
+          constexpr const char* names[] = {"DIM", "LUN", "MAR", "MER", "JEU", "VEN", "SAM"};
+          struct tm when = {};
+          when.tm_year = atoi(isoDate) - 1900;
+          when.tm_mon = atoi(isoDate + 5) - 1;
+          when.tm_mday = atoi(isoDate + 8);
+          when.tm_hour = 12;
+          mktime(&when);
+          snprintf(day.date, sizeof(day.date), "%s %.2s", names[when.tm_wday % 7], isoDate + 8);
           day.code = codes[i].as<int>();
           day.highC = highs[i].as<float>();
           day.lowC = lows[i].as<float>();
           day.rainPercent = rain[i].as<int>();
         }
       }
-      copyClean(weatherStatus, sizeof(weatherStatus), "METEO ACTUALISEE", "");
+      copyFrenchForScreen(weatherStatus, sizeof(weatherStatus), "MÉTÉO ACTUALISÉE");
     } else {
-      copyClean(weatherStatus, sizeof(weatherStatus), "REPONSE METEO INVALIDE", "");
+      copyFrenchForScreen(weatherStatus, sizeof(weatherStatus), "RÉPONSE MÉTÉO INVALIDE");
     }
   } else {
-    copyClean(weatherStatus, sizeof(weatherStatus), "METEO INDISPONIBLE", "");
+    copyFrenchForScreen(weatherStatus, sizeof(weatherStatus), "MÉTÉO INDISPONIBLE");
   }
   http.end();
   Serial.printf("[METEO] HTTP=%d code=%d\n", code, weatherCode);
@@ -4077,7 +4193,7 @@ void handleGeminiRoot() {
   html += F("<form method='post' action='/ai/test'><button type='submit'>Retester la connexion</button></form>");
   html += F("<p><a href='/'>Configuration Wi-Fi</a></p></main></body></html>");
   setupServer.sendHeader("Cache-Control", "no-store");
-  setupServer.send(200, "text/html", html);
+  setupServer.send(200, "text/html; charset=utf-8", html);
 }
 
 void handleGeminiSave() {
@@ -4435,6 +4551,7 @@ void startWifiPortal() {
   setupServer.on("/ai/test", HTTP_POST, handleGeminiTest);
   setupServer.onNotFound(handleSetupRoot);
   setupServer.begin();
+  if (setupApStarted) setupDns.start(53, "*", WiFi.softAPIP());
   setupPortalActive = true;
   Serial.printf("[WIFI] Portail actif: FlightDesk-Setup http://%s\n",
                 WiFi.softAPIP().toString().c_str());
@@ -4490,7 +4607,7 @@ void serviceWifi(uint32_t now) {
       startWifiPortal();
       if (appView == AppView::Radar && selectedPlane < 0 && !anecdoteOpen && !photoOpen) {
         appView = AppView::Settings;
-        wifiOpen = true;
+        wifiOpen = wifiOpenedAuto = true;
       }
     }
   }
@@ -4662,7 +4779,7 @@ bool resolvePostalCode(const char* code, double& lat, double& lon) {
     }
   }
   if (WiFi.status() != WL_CONNECTED) {
-    copyClean(postalError, sizeof(postalError), "WIFI REQUIS", "");
+    copyFrenchForScreen(postalError, sizeof(postalError), "WIFI REQUIS");
     return false;
   }
 
@@ -4678,20 +4795,20 @@ bool resolvePostalCode(const char* code, double& lat, double& lon) {
   http.setUserAgent("FlightDesk/0.2 (https://github.com/jeanne0r/FlightDesk)");
   http.setTimeout(9000);
   if (!http.begin(client, url)) {
-    copyClean(postalError, sizeof(postalError), "RESEAU INDISPONIBLE", "");
+    copyFrenchForScreen(postalError, sizeof(postalError), "RÉSEAU INDISPONIBLE");
     return false;
   }
   const int status = http.GET();
   if (status != HTTP_CODE_OK) {
     http.end();
-    copyClean(postalError, sizeof(postalError), "RESEAU INDISPONIBLE", "");
+    copyFrenchForScreen(postalError, sizeof(postalError), "RÉSEAU INDISPONIBLE");
     return false;
   }
   JsonDocument doc;
   const DeserializationError error = deserializeJson(doc, http.getStream());
   http.end();
   if (error) {
-    copyClean(postalError, sizeof(postalError), "REPONSE INVALIDE", "");
+    copyFrenchForScreen(postalError, sizeof(postalError), "RÉPONSE INVALIDE");
     return false;
   }
   for (JsonObject result : doc["results"].as<JsonArray>()) {
@@ -4702,7 +4819,7 @@ bool resolvePostalCode(const char* code, double& lat, double& lon) {
     lon = attrs["lon"].as<double>();
     return true;
   }
-  copyClean(postalError, sizeof(postalError), "NPA INTROUVABLE", "");
+  copyFrenchForScreen(postalError, sizeof(postalError), "NPA INTROUVABLE");
   return false;
 }
 
@@ -4831,10 +4948,10 @@ void handlePostalKeyboardTap(uint16_t x, uint16_t y) {
         if (length) postalInput[length - 1] = '\0';
       } else if (row == 3 && col == 2) {
         if (length != 4) {
-          copyClean(postalError, sizeof(postalError), "4 CHIFFRES REQUIS", "");
+          copyFrenchForScreen(postalError, sizeof(postalError), "4 CHIFFRES REQUIS");
           return;
         }
-        copyClean(postalError, sizeof(postalError), "RECHERCHE...", "");
+        copyFrenchForScreen(postalError, sizeof(postalError), "RECHERCHE...");
         drawRadarFrame();
         double lat = 0.0;
         double lon = 0.0;
@@ -4936,7 +5053,7 @@ void startVoiceQuestion(bool resuming = false) {
   cancelVoice();
   if (!resuming) assistantScroll = assistantMaxScroll = 0;
   const char* status = "PARLE MAINTENANT";
-  if (!storedGeminiKey[0]) status = "CLE GEMINI ABSENTE";
+  if (!storedGeminiKey[0]) status = "CLÉ GEMINI ABSENTE";
   else if (WiFi.status() != WL_CONNECTED) status = "WIFI HORS LIGNE";
   else if (!audioCaptureQuestion()) status = "AUDIO OCCUPE";
   else {
@@ -4963,19 +5080,19 @@ void serviceVoice() {
       } else if (!encoded || !encoded[0]) {
         ++conversationMisses;
         conversationNextMs = millis() + 1000;
-        strlcpy(assistantStatus, "MICRO OU MEMOIRE KO", sizeof(assistantStatus));
+        strlcpy(assistantStatus, "MICRO OU MÉMOIRE KO", sizeof(assistantStatus));
       }
       else {
         assistantAudio = capturedAudio.release();
         assistantQuestion = "";
         updateAssistantContext();
-        strlcpy(assistantStatus, "GEMINI REFLECHIT...", sizeof(assistantStatus));
+        strlcpy(assistantStatus, "GEMINI RÉFLÉCHIT...", sizeof(assistantStatus));
         assistantRequested = true;
       }
     }
   }
   if (playing && !audioBusy()) playing = false;
-  if (capturing && audioSpeechHeard()) strlcpy(assistantStatus, "JE T'ECOUTE", sizeof(assistantStatus));
+  if (capturing && audioSpeechHeard()) strlcpy(assistantStatus, "JE T'ÉCOUTE", sizeof(assistantStatus));
   if (conversation && (appView != AppView::Assistant || assistantKeyboard)) {
     conversation = false;
     if (capturing) cancelVoice();
@@ -4992,6 +5109,10 @@ void serviceVoice() {
   if (detailDone.exchange(false) && speakDetail && anecdoteOpen) {
     speakDetail = false;
     if (anecdoteAnswer[0]) toggleSpeech(spokenDetail);
+  }
+  if (speakWeather && !weatherRequested && !weatherInProgress) {
+    speakWeather = false;
+    if (appView == AppView::Weather && weatherCode >= 0) toggleSpeech(weatherSpeech());
   }
   if (jokeDone.exchange(false) && speakJoke && appView == AppView::Joke) {
     speakJoke = false;
@@ -5030,12 +5151,10 @@ void handleTap(uint16_t x, uint16_t y) {
 
   if (appView != AppView::Radar) {
     if (appView == AppView::Joke || appView == AppView::Weather) {
-      if (inRect(x, y, 87, 304, appView == AppView::Joke ? 153 : 102, 34)) {
+      if (inRect(x, y, 88, 336, 152, 46)) {
         if (appView == AppView::Joke) requestJoke();
         else requestWeather();
-      } else if (appView == AppView::Weather && inRect(x, y, 195, 304, 90, 34) && audioReady()) {
-        if (appView == AppView::Weather && !weatherRequested && !weatherInProgress) toggleSpeech(weatherSpeech());
-      } else if (inRect(x, y, appView == AppView::Joke ? 240 : 291, 304, appView == AppView::Joke ? 151 : 100, 34)) {
+      } else if (inRect(x, y, 240, 336, 152, 46)) {
         cancelVoice();
         appView = AppView::Radar;
       }
@@ -5044,24 +5163,27 @@ void handleTap(uint16_t x, uint16_t y) {
     if (appView == AppView::Assistant) {
       if (assistantKeyboard) {
         handleAssistantKeyboard(x, y);
-      } else if (audioReady() && inRect(x, y, 208, 314, 64, 44)) {
-        if (capturing) {  // deuxieme appui : coupe le micro
-          conversation = false;
-          cancelVoice();
-          strlcpy(assistantStatus, "MICRO COUPE", sizeof(assistantStatus));
-        } else {
-          startVoiceQuestion(false);
-        }
-      } else if (inRect(x, y, 94, 319, 108, 34)) {
-        startWifiPortal();
-      } else if (!audioReady() && inRect(x, y, 208, 319, 64, 34) && !assistantBusy()) {
-        cancelVoice();
-        assistantNumeric = false;
-        assistantKeyboard = true;
-      } else if (inRect(x, y, 278, 319, 108, 34)) {
+        return;
+      }
+      const bool answered = assistantAnswer[0];
+      const bool action = answered ? inRect(x, y, 88, 336, 152, 46)
+                                   : inRect(x, y, 176, 178, 128, 128);
+      const bool back = inRect(x, y, answered ? 240 : 166, 336, answered ? 152 : 148, 46);
+      if (back) {
         cancelVoice();
         assistantStatus[0] = 0;
         appView = AppView::Radar;
+      } else if (action && !audioReady()) {
+        if (assistantBusy()) return;
+        cancelVoice();
+        assistantNumeric = false;
+        assistantKeyboard = true;
+      } else if (action && capturing) {  // deuxieme appui : coupe le micro
+        conversation = false;
+        cancelVoice();
+        strlcpy(assistantStatus, "MICRO COUPÉ", sizeof(assistantStatus));
+      } else if (action) {
+        startVoiceQuestion(false);
       }
       return;
     }
@@ -5071,7 +5193,7 @@ void handleTap(uint16_t x, uint16_t y) {
         return;
       }
       if (infoOpen || wifiOpen) {
-        if (inRect(x, y, 177, 328, 126, 33)) infoOpen = wifiOpen = false;
+        if (inRect(x, y, 166, 336, 148, 46)) infoOpen = wifiOpen = wifiOpenedAuto = false;
         return;
       }
       if (preferencesOpen && rotationOpen) {
@@ -5080,13 +5202,13 @@ void handleTap(uint16_t x, uint16_t y) {
           if (inRect(x, y, 100 + i * 72, 200, 64, 42)) { setScreenRotation(screenRotation + steps[i], true); return; }
           if (inRect(x, y, 100 + i * 72, 256, 64, 42)) { setScreenRotation(i * 90, true); return; }
         }
-        if (inRect(x, y, 177, 322, 126, 32)) rotationOpen = false;
+        if (inRect(x, y, 166, 336, 148, 46)) rotationOpen = false;
         return;
       }
       if (preferencesOpen) {
-        if (inRect(x, y, 177, 328, 126, 33)) { preferencesOpen = false; return; }
+        if (inRect(x, y, 166, 336, 148, 46)) { preferencesOpen = false; return; }
         for (int i = 0; i < 8; ++i) {
-          if (!inRect(x, y, 100 + i % 2 * 144, 150 + i / 2 * 43, 136, 36)) continue;
+          if (!inRect(x, y, i % 2 ? 244 : 88, 134 + i / 2 * 49, 148, 42)) continue;
           switch (i) {
             case 0: togglePreference(maleVoice, "male_voice"); break;
             case 1: 
@@ -5114,26 +5236,26 @@ void handleTap(uint16_t x, uint16_t y) {
         handlePostalKeyboardTap(x, y);
         return;
       }
-      if (inRect(x, y, 154, 178, 172, 31)) {
+      if (inRect(x, y, 88, 172, 148, 37)) {
         postalInput[0] = '\0';
         postalError[0] = '\0';
         postalKeyboardOpen = true;
         return;
       }
-      if (inRect(x, y, 100, 214, 280, 33)) {
+      if (inRect(x, y, 88, 214, 312, 37)) {
         constexpr int ranges[] = {20, 50, 100, 250};
-        const int index = (x - 100) / 72;
+        const int index = (x - 88) / 78;
         if (index < 4) setRadarRange(ranges[index]);
         return;
       }
-      if (inRect(x, y, 100, 253, 47, 31)) { changeBrightness(-10); return; }
-      if (inRect(x, y, 333, 253, 47, 31)) { changeBrightness(10); return; }
-      if (inRect(x, y, 100, 289, 47, 31)) { changeVolume(-5); return; }
-      if (inRect(x, y, 333, 289, 47, 31)) { changeVolume(5); return; }
-      if (inRect(x, y, 100, 142, 136, 31)) { infoOpen = true; return; }
-      if (inRect(x, y, 244, 142, 136, 31)) { preferencesOpen = true; return; }
-      if (inRect(x, y, 100, 326, 136, 31)) { startWifiPortal(); wifiOpen = true; return; }
-      if (inRect(x, y, 244, 326, 136, 31)) {
+      if (inRect(x, y, 88, 256, 62, 37)) { changeBrightness(-10); return; }
+      if (inRect(x, y, 330, 256, 62, 37)) { changeBrightness(10); return; }
+      if (inRect(x, y, 88, 298, 62, 37)) { changeVolume(-5); return; }
+      if (inRect(x, y, 330, 298, 62, 37)) { changeVolume(5); return; }
+      if (inRect(x, y, 88, 130, 148, 37)) { infoOpen = true; return; }
+      if (inRect(x, y, 244, 130, 148, 37)) { preferencesOpen = true; return; }
+      if (inRect(x, y, 244, 172, 148, 37)) { startWifiPortal(); wifiOpen = true; return; }
+      if (inRect(x, y, 166, 338, 148, 42)) {
         appView = AppView::Radar;
         return;
       }
@@ -5376,7 +5498,7 @@ void fetchAssistantReply() {
   assistantResult = "";
   assistantHttp = 0;
   if (!storedGeminiKey[0] || WiFi.status() != WL_CONNECTED) {
-    assistantResultStatus = storedGeminiKey[0] ? "WIFI HORS LIGNE" : "CLE GEMINI ABSENTE";
+    assistantResultStatus = storedGeminiKey[0] ? "WIFI HORS LIGNE" : "CLÉ GEMINI ABSENTE";
     return;
   }
   if (time(nullptr) < 1700000000) {
@@ -5438,7 +5560,7 @@ void fetchAssistantReply() {
   const size_t bodyLength = measureJson(request);
   std::unique_ptr<uint8_t, decltype(&free)> body(
       static_cast<uint8_t*>(heap_caps_malloc(bodyLength + 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)), free);
-  assistantResultStatus = "MEMOIRE INSUFFISANTE";
+  assistantResultStatus = "MÉMOIRE INSUFFISANTE";
   if (request.overflowed() || !body ||
       serializeJson(request, reinterpret_cast<char*>(body.get()), bodyLength + 1) != bodyLength) return;
   request.clear();
@@ -5474,7 +5596,7 @@ void fetchAssistantReply() {
       }
     }
   } else if (code == 429) {
-    assistantResultStatus = "QUOTA GEMINI DEPASSE";
+    assistantResultStatus = "QUOTA GEMINI DÉPASSÉ";
   }
   http.end();
   assistantResult.trim();
@@ -5482,7 +5604,7 @@ void fetchAssistantReply() {
   if (spoken) {
     JsonDocument reply;
     if (deserializeJson(reply, assistantResult)) {
-      assistantResultStatus = "REPONSE ILLISIBLE";
+      assistantResultStatus = "RÉPONSE ILLISIBLE";
       assistantResult = "";
       return;
     }
@@ -5524,7 +5646,7 @@ void submitAssistantQuestion() {
   assistantAnswer[0] = '\0';
   assistantScroll = 0;
   assistantMaxScroll = 0;
-  strlcpy(assistantStatus, "GEMINI REFLECHIT...", sizeof(assistantStatus));
+  strlcpy(assistantStatus, "GEMINI RÉFLÉCHIT...", sizeof(assistantStatus));
   assistantRequested.store(true);
 }
 
@@ -5773,7 +5895,7 @@ void setup() {
   navActivity = bootMs;
   if (setupPortalActive && WiFi.status() != WL_CONNECTED) {
     appView = AppView::Settings;
-    wifiOpen = true;
+    wifiOpen = wifiOpenedAuto = true;
   }
   lastActivityMs = bootMs;
   printStatus();
@@ -5835,7 +5957,13 @@ void loop() {
     ArduinoOTA.handle();
   }
 
+  if (wifiOpenedAuto && WiFi.status() == WL_CONNECTED && !wifiTrialStartedMs && !wifiReconnectAtMs) {
+    wifiOpenedAuto = false;
+    if (wifiOpen && appView == AppView::Settings) appView = AppView::Radar;
+    wifiOpen = false;
+  }
   if (setupPortalActive) {
+    setupDns.processNextRequest();
     setupServer.handleClient();
   }
 

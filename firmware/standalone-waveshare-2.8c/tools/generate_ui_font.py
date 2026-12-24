@@ -7,13 +7,15 @@ from PIL import Image, ImageDraw, ImageFont
 FONT = Path("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf")
 OUTPUT = Path(__file__).resolve().parents[1] / "src" / "ui_font.h"
 SIZES = (9, 12, 18, 27)
+# ASCII, puis Latin-1 (accents, degre, guillemets), puis oe. Ordre repris par glyphIndex().
+CODES = [*range(32, 127), *range(0xA0, 0x100), 0x152, 0x153]
 
 
 def make_font(size):
     font = ImageFont.truetype(str(FONT), size)
     glyphs = []
     pixels = []
-    for code in range(32, 127):
+    for code in CODES:
         image = Image.new("L", (size * 3, size * 2), 0)
         ImageDraw.Draw(image).text((0, 0), chr(code), font=font, fill=255)
         bbox = image.getbbox()
@@ -42,7 +44,7 @@ def main():
     ]
     for size in SIZES:
         glyphs, pixels = make_font(size)
-        lines.append(f"const UiGlyph kUiGlyphs{size}[95] PROGMEM = {{")
+        lines.append(f"const UiGlyph kUiGlyphs{size}[{len(CODES)}] PROGMEM = {{")
         lines.extend("  {" + ", ".join(map(str, glyph)) + "}," for glyph in glyphs)
         lines.append("};")
         lines.append(f"const uint8_t kUiPixels{size}[{len(pixels)}] PROGMEM = {{")
