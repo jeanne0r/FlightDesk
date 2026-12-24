@@ -220,6 +220,7 @@ RTC_NOINIT_ATTR uint32_t rtcResetReason;
 // Valeur propre a l'arret : apres une mise a jour, ces variables peuvent avoir change de place.
 constexpr uint32_t kPowerOffMarker = 0x0FF5EE9Du;
 RTC_NOINIT_ATTR uint32_t rtcPowerOff, rtcPowerOffTestS;
+RTC_NOINIT_ATTR uint32_t rtcLcdMhz, rtcLcdMhzCheck;  // essai de frequence, le temps d'un demarrage
 RTC_NOINIT_ATTR uint32_t rtcOffMarker, rtcOffSeconds, rtcOffWake;  // bilan du dernier arret
 RTC_NOINIT_ATTR int32_t rtcOffFirstMv, rtcOffLastMv;
 int bootResetReason = 0;
@@ -3641,12 +3642,15 @@ constexpr int kLcdHistory = 60;
 volatile uint32_t lcdFrames = 0, lcdUnderflows = 0, lcdLate = 0;
 volatile uint8_t lcdUnderflowBySecond[kLcdHistory], lcdLateBySecond[kLcdHistory];
 int lcdDmaChannel = -1;
+volatile uint32_t tlsInPsram = 0;  // blocs TLS places en PSRAM faute de RAM interne
+uint32_t lcdMhz = 12;
+constexpr uint32_t kLcdClocksPerFrame = 548 * 508;  // image et marges
 bool onLcdFrame(esp_lcd_panel_handle_t, esp_lcd_rgb_panel_event_data_t*, void*) {
   static int64_t last = 0;
   const int64_t now = esp_timer_get_time();
   const int second = static_cast<int>(now / 1000000);
   ++lcdFrames;
-  if (last && now - last > 26000) {  // une image dure 23,6 ms
+  if (last && now - last > kLcdClocksPerFrame / lcdMhz * 11 / 10) {
     ++lcdLate;
     if (second < kLcdHistory && lcdLateBySecond[second] < 255) ++lcdLateBySecond[second];
   }
@@ -3701,9 +3705,12 @@ bool initDisplay() {
 
   esp_lcd_rgb_panel_config_t rgbConfig = {};
   rgbConfig.clk_src = LCD_CLK_SRC_PLL240M;
-  // Lower than the official 30 MHz demo while we are still using the older
-  // Arduino-bundled esp_lcd driver without its bounce-buffer option.
-  rgbConfig.timings.pclk_hz = 12 * 1000 * 1000;
+  // 12 MHz : 43 images/s. La demo officielle est a 30 MHz, mais ce pilote n'a pas de tampon de
+  // secours : a 16 MHz l'image tremble en permanence, sans que lcd_underflows le voie.
+  lcdMhz = 12;
+  if (rtcLcdMhzCheck == (rtcLcdMhz ^ kPowerOffMarker) && rtcLcdMhz >= 10 && rtcLcdMhz <= 20) lcdMhz = rtcLcdMhz;
+  rtcLcdMhzCheck = 0;
+  rgbConfig.timings.pclk_hz = lcdMhz * 1000 * 1000;
   rgbConfig.timings.h_res = kHeight;
   rgbConfig.timings.v_res = kWidth;
   rgbConfig.timings.hsync_pulse_width = 8;
@@ -3735,6 +3742,7 @@ bool initDisplay() {
   ESP_ERROR_CHECK(esp_lcd_panel_reset(lcdPanel));
   ESP_ERROR_CHECK(esp_lcd_panel_init(lcdPanel));
   for (int i = 0; i < 5; ++i) if (GDMA.channel[i].out.peri_sel.sel == 5) lcdDmaChannel = i;  // 5 : LCD_CAM
+  if (lcdDmaChannel >= 0) GDMA.channel[lcdDmaChannel].out.pri.tx_pri = 9;  // avant le chiffrement et le son
 
   frame = static_cast<uint16_t*>(heap_caps_malloc(kWidth * kHeight * sizeof(uint16_t),
                                                  MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
@@ -4789,6 +4797,9 @@ void handleStatus() {
   doc["range_km"] = radarRangeKm;
   doc["npa"] = currentPostal;
   doc["lcd_channel"] = lcdDmaChannel;
+  doc["lcd_mhz"] = lcdMhz;
+  doc["lcd_burst"] = lcdDmaChannel >= 0 ? int(GDMA.channel[lcdDmaChannel].out.conf1.out_ext_mem_bk_size) : -1;
+  doc["tls_in_psram"] = tlsInPsram;
   doc["lcd_frames"] = lcdFrames;
   doc["lcd_underflows"] = lcdUnderflows;
   doc["lcd_late"] = lcdLate;
@@ -5090,6 +5101,10 @@ void handlePower() {
   }
   statusServer.send(200, "text/plain", "arret");
   delay(100);
+  if (statusServer.hasArg("lcd")) {
+    rtcLcdMhz = statusServer.arg("lcd").toInt();
+    rtcLcdMhzCheck = rtcLcdMhz ^ kPowerOffMarker;
+  }
   powerOff(statusServer.arg("test").toInt());
 }
 
@@ -6869,10 +6884,13 @@ void serviceFirmwareCheck(uint32_t now) {
 }
 
 // Une connexion TLS demande deux blocs de 17 Ko d'un seul tenant. En RAM interne fragmentee ils
-// finissent par manquer, et tout le HTTPS echoue jusqu'au redemarrage : ils vont en PSRAM.
+// finissent par manquer, et tout le HTTPS echoue jusqu'au redemarrage. En PSRAM, le dechiffrement
+// dispute la memoire a l'ecran, qui tremble. Donc : RAM interne tant qu'elle est large, sinon PSRAM.
 void* tlsCalloc(size_t count, size_t size) {
   if (count && size > SIZE_MAX / count) return nullptr;
-  if (count * size >= 4096) {
+  if (count * size >= 4096 &&
+      heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) < count * size + 16 * 1024) {
+    ++tlsInPsram;
     if (void* block = heap_caps_calloc(count, size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)) return block;
   }
   return heap_caps_calloc(count, size, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
