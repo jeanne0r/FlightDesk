@@ -65,7 +65,7 @@ Commande à distance : `/music?do=play&n=0..3` et `/music?do=stop`.
 **Prononciation** : la page `http://<ip>:8081/mots` contient une ligne par mot, par exemple
 `Payerne = paye air ne`, et permet d’écouter une phrase d’essai. Seule la voix s’en sert.
 
-**Batterie** : le pourcentage s’affiche en bas du radar avec la barre, tout le temps sous
+**Batterie** : le pourcentage s’affiche dans **RÉGL → LIEU**, et en bas du radar sous
 15 %, et dans **RÉGL → INFO** avec la tension (GPIO4). C’est une estimation : elle est trop
 haute pendant la charge.
 
@@ -131,10 +131,10 @@ GPIO44 (depuis le micro, J9 RXD).
 
 ## Voyage
 
-**RÉGL → LIEU** : raccourcis vers quatre aéroports très fréquentés, **SURPRISE** (un aéroport au
-hasard), retour à la maison et code postal. **VOYAGE** ouvre la carte du monde : toucher une région
+Sous la barre du radar, **SURPRISE** part vers un aéroport au hasard et **VOYAGE** ouvre la carte du monde : toucher une région
 l'agrandit, puis toucher un aéroport ou n'importe quel lieu y déplace le radar. Le nom et l'heure
 locale s'affichent en haut. **HOME** ramène à la maison, un redémarrage aussi.
+**RÉGL → LIEU** contient la batterie, la maison, le code postal et quatre aéroports très fréquentés.
 
 La carte et la liste des aéroports viennent de `tools/generate_world.py` (Natural Earth et
 OurAirports, domaine public). L'heure n'est pas affichée quand la règle d'été est particulière.
@@ -143,7 +143,8 @@ La couverture dépend des récepteurs bénévoles : bonne en Europe et en Améri
 ## Sons et arrêt
 
 Jingles de démarrage et d'arrêt et alarme sont des compositions originales, calculées par
-`include/jingles.h`. L'alarme sonne plus longtemps pour un code 7500, 7600 ou 7700.
+`include/jingles.h`. Au démarrage, la voix dit ensuite
+« Salut » et le nom du propriétaire. L'alarme sonne plus longtemps pour un code 7500, 7600 ou 7700.
 
 **RÉGL → ÉTEINDRE** met la carte en sommeil : écran, Wi-Fi et processeur à l'arrêt. Elle se rallume
 quand la charge démarre (saut de tension de la batterie) ou avec un doigt gardé 3 s sur l'écran.

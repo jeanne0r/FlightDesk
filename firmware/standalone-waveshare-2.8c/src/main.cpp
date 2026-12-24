@@ -2521,6 +2521,8 @@ void drawListen(int x, int y, uint16_t green, uint16_t text) {
   if (audioReady()) drawButton(x, y, 90, 34, speechBusy() ? "STOP" : "ÉCOUTER", green, text);
 }
 
+void drawBattery(int y, int battery, uint16_t text);
+
 // Distance affichee : depuis la maison, ou depuis le lieu visite.
 double kmFromPlace(double lat, double lon) {
   return travelling ? distanceKm(travelLat, travelLon, lat, lon) : distanceKm(homeLat, homeLon, lat, lon);
@@ -2741,8 +2743,8 @@ void drawMenuPanel(uint16_t green, uint16_t text, uint16_t panel) {
       drawPanelFrame("LIEU");
       char npa[24];
       snprintf(npa, sizeof(npa), "MAISON %s", homePostal);
-      drawButton(leftX, 130, halfW, 37, "VOYAGE", rgb565(255, 166, 55), text);
-      drawButton(rightX, 130, halfW, 37, "SURPRISE", rgb565(255, 166, 55), text);
+      const int battery = batteryPercent(batteryVolts);
+      if (battery >= 0) drawBattery(142, battery, text);
       drawButton(leftX, 172, halfW, 37, npa, green, text);
       drawButton(rightX, 172, halfW, 37, "CODE POSTAL", green, text);
       drawTextCentered(240, 224, "SPÉCIAL TRAFIC", green, 1);
@@ -2961,6 +2963,24 @@ void drawScreenNav(uint16_t green, uint16_t text, uint16_t panel) {
     drawRoundRect(x, y, width, height, 12, active ? green : rgb565(20, 58, 38));
     drawTextCentered(x + width / 2, y + 10, labels[i], active ? green : rgb565(178, 206, 188), 0);
   }
+  const uint16_t orange = rgb565(255, 166, 55);
+  for (int i = 0; i < 2; ++i) {
+    const int x = i ? 243 : 133;
+    blendRoundRect(x, 393, 104, height, 12, rgb565(1, 10, 10), 210);
+    drawRoundRect(x, 393, 104, height, 12, orange);
+    drawTextCentered(x + 52, 403, i ? "SURPRISE" : "VOYAGE", text, 0);
+  }
+}
+
+// Pile et pourcentage, centres sur 240.
+void drawBattery(int y, int battery, uint16_t text) {
+  const uint16_t color = battery <= 15 ? rgb565(255, 92, 80) : text;
+  char label[8];
+  snprintf(label, sizeof(label), "%d %%", battery);
+  drawRoundRect(207, y + 1, 24, 13, 3, color);
+  fillRect(231, y + 5, 2, 5, color);
+  fillRect(209, y + 3, max(1, battery * 20 / 100), 9, color);
+  drawText(239, y, label, color, 1);
 }
 
 void drawDiagnostics(uint16_t green, uint16_t text, uint16_t panel) {
@@ -3466,15 +3486,8 @@ void drawRadarFrame() {
     if (navVisible(now)) drawScreenNav(green, text, rgb565(1, 12, 12));
     drawAlert(text);
     const int battery = batteryPercent(batteryVolts);
-    if (battery >= 0 && (navVisible(now) || battery <= 15)) {
-      const uint16_t color = battery <= 15 ? rgb565(255, 92, 80) : text;
-      char label[8];
-      snprintf(label, sizeof(label), "%d %%", battery);
-      drawRoundRect(207, 409, 24, 13, 3, color);
-      fillRect(231, 413, 2, 5, color);
-      fillRect(209, 411, max(1, battery * 20 / 100), 9, color);
-      drawText(239, 408, label, color, 1);
-    }
+    // Sa place habituelle est dans LIEU ; sur le radar, seulement quand elle est faible.
+    if (battery >= 0 && battery <= 15 && !navVisible(now)) drawBattery(408, battery, text);
     if (!trafficLive || trafficFetchFailed || now - snapshotMs >= 20000) {
       char age[36];
       if (trafficLive) snprintf(age, sizeof(age), "TRAFIC %lu S", (unsigned long)((now - snapshotMs) / 1000));
@@ -5342,7 +5355,12 @@ bool inRadarCircle(uint16_t x, uint16_t y) {
 }
 
 bool inBottomNav(uint16_t x, uint16_t y) {
-  return inRect(x, y, 52, 344, 376, 58);
+  return inRect(x, y, 52, 344, 376, 47);
+}
+
+// VOYAGE et SURPRISE, sous la barre.
+bool inTravelRow(uint16_t x, uint16_t y) {
+  return inRect(x, y, 128, 391, 224, 42);
 }
 
 void invalidateLiveData() {
@@ -5416,6 +5434,8 @@ void handleWorldTap(uint16_t x, uint16_t y) {
   }
   if (inRect(x, y, 244, 356, 148, 72)) {
     worldOpen = false;
+    appView = AppView::Radar;
+    radarBaseDirty = true;  // la carte du monde a recouvert tout l'ecran
     return;
   }
   double lat, lon;
@@ -6004,9 +6024,7 @@ void handleTap(uint16_t x, uint16_t y) {
         return;
       }
       if (placeOpen) {
-        if (inRect(x, y, 88, 130, 148, 37)) showWorld(WorldView());
-        else if (inRect(x, y, 244, 130, 148, 37)) travelSurprise();
-        else if (inRect(x, y, 88, 172, 148, 37)) {
+        if (inRect(x, y, 88, 172, 148, 37)) {
           placeOpen = false;
           appView = AppView::Radar;
           recenterMap();
@@ -6111,6 +6129,16 @@ void handleTap(uint16_t x, uint16_t y) {
     return;
   }
 
+  if (inTravelRow(x, y)) {
+    if (x >= 240) {
+      travelSurprise();
+    } else {
+      placeOpen = false;
+      appView = AppView::Settings;
+      showWorld(WorldView());
+    }
+    return;
+  }
   if (inBottomNav(x, y)) {
     if (x < 129) {
       appView = AppView::Radar;
@@ -6843,6 +6871,10 @@ void serviceAudioStart(uint32_t now) {
     // Jingle au demarrage normal seulement, pas apres un plantage en pleine nuit.
     if (audioBegin() && (bootResetReason == ESP_RST_POWERON || bootResetReason == ESP_RST_SW)) {
       audioRequestJingle(Jingle::Startup);
+      // La voix attend la fin du jingle ; sans nom, sans cle ou sans Wi-Fi, le jingle suffit.
+      if (ownerName[0] && storedGeminiKey[0] && WiFi.status() == WL_CONNECTED && !capturing && !speechBusy()) {
+        pendingSpeech = String("Salut ") + ownerName + " !";
+      }
     }
     audioStartedAtMs = now;
   }
