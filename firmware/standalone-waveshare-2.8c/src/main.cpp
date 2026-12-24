@@ -2433,9 +2433,8 @@ void drawMenuPanel(uint16_t green, uint16_t text, uint16_t panel) {
     drawTextCentered(240, 152, jokeStatus, green, 1);
     if (jokeAnswer[0]) jokeMaxScroll = drawWrappedText(100, 183, 280, 6, jokeAnswer, text, jokeScroll);
     else if (jokeRequested || jokeInProgress) drawTextCentered(240, 220, "Recherche en cours...", text, 1);
-    drawButton(87, 304, 102, 34, "ENCORE", green, text);
-    drawListen(195, 304, green, text);
-    drawButton(291, 304, 100, 34, "RETOUR", green, text);
+    drawButton(89, 304, 147, 34, "ENCORE", green, text);
+    drawButton(244, 304, 147, 34, "RETOUR", green, text);
     return;
   }
 
@@ -5019,13 +5018,12 @@ void handleTap(uint16_t x, uint16_t y) {
 
   if (appView != AppView::Radar) {
     if (appView == AppView::Joke || appView == AppView::Weather) {
-      if (inRect(x, y, 87, 304, 102, 34)) {
+      if (inRect(x, y, 87, 304, appView == AppView::Joke ? 153 : 102, 34)) {
         if (appView == AppView::Joke) requestJoke();
         else requestWeather();
-      } else if (inRect(x, y, 195, 304, 90, 34) && audioReady()) {
-        if (appView == AppView::Joke && !jokeRequested && !jokeInProgress) toggleSpeech(spokenJoke);
+      } else if (appView == AppView::Weather && inRect(x, y, 195, 304, 90, 34) && audioReady()) {
         if (appView == AppView::Weather && !weatherRequested && !weatherInProgress) toggleSpeech(weatherSpeech());
-      } else if (inRect(x, y, 291, 304, 100, 34)) {
+      } else if (inRect(x, y, appView == AppView::Joke ? 240 : 291, 304, appView == AppView::Joke ? 151 : 100, 34)) {
         cancelVoice();
         appView = AppView::Radar;
       }

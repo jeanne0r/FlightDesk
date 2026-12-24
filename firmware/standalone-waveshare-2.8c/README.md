@@ -43,7 +43,7 @@ La question audio est envoyée à Gemini avec le contexte du radar et les
 radar utilise le vol suivi. Sans matériel audio, **ÉCRIRE** remplace le micro.
 
 Gemini lit les réponses, anecdotes et gags. **ÉCOUTER** relance la lecture
-ou lit les prévisions météo. **STOP** interrompt la lecture. Les indications
+des anecdotes ou lit les prévisions météo. **STOP** interrompt la lecture. Les indications
 colorées sur l’écran signalent l’écoute, la préparation et la lecture.
 Le firmware ne pilote pas les LED internes propres à la Ball. La synthèse
 vocale conserve les accents et suit le choix **VAUDOIS** ou **FRANÇAIS**. L’audio arrive en
