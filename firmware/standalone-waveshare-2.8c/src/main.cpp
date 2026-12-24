@@ -206,7 +206,7 @@ constexpr uint32_t kNetworkMarker = 0x46444e57;
 
 enum class NetworkWork : uint32_t {
   Idle, Traffic, MapTile, MapDecode, Enrichment, Assistant, Anecdote,
-  Joke, Weather, Speech, GeminiTest
+  Joke, Speech, GeminiTest
 };
 
 class NetworkLease {
@@ -486,32 +486,12 @@ int jokeFingerprintNext = 0;
 std::atomic<bool> jokeRequested{false};
 std::atomic<bool> jokeInProgress{false};
 int lastJokeHttpCode = 0;
-char weatherStatus[48] = "";
-std::atomic<bool> weatherRequested{false};
-std::atomic<bool> weatherInProgress{false};
-double requestedWeatherLat = 0;
-double requestedWeatherLon = 0;
-float weatherTemperatureC = 0;
-float weatherWindKmh = 0;
-int weatherHumidity = 0;
-int weatherCode = -1;
-struct WeatherForecastDay {
-  char date[8];
-  int code;
-  float highC;
-  float lowC;
-  int rainPercent;
-};
-WeatherForecastDay weatherForecast[3] = {};
-int weatherForecastCount = 0;
-int lastWeatherHttpCode = 0;
 
 enum class AppView : uint8_t {
   Radar,
   Settings,
   Assistant,
   Joke,
-  Weather,
   Music
 };
 
@@ -532,7 +512,7 @@ char* assistantAudio = nullptr;
 std::atomic<int> assistantHttp{0};
 String spokenJoke, spokenDetail, spokenAssistant;
 std::atomic<bool> jokeDone{false}, detailDone{false};
-bool speakWeather = false, speakJoke = false, speakDetail = false, capturing = false, playing = false;
+bool speakJoke = false, speakDetail = false, capturing = false, playing = false;
 // Conversation : le micro se rallume apres chaque reponse, tant que la fenetre IA est ouverte.
 bool conversation = false;
 int conversationMisses = 0;      // echecs ou phrases incomprises de suite
@@ -550,7 +530,7 @@ bool speechBusy() {
 void cancelVoice() {
   audioCancelVoice();
   ++voiceGeneration;
-  capturing = playing = speakJoke = speakDetail = speakWeather = false;
+  capturing = playing = speakJoke = speakDetail = false;
   pendingSpeech = "";
   voiceNotice = "";
 }
@@ -2372,36 +2352,6 @@ void drawMapWatermark(uint16_t terrain, uint16_t forest, uint16_t road, uint16_t
   drawText(388, 256, "A1", label, 1);
 }
 
-const char* weatherCodeLabel(int code) {
-  if (code == 0) return "SOLEIL";
-  if (code == 1 || code == 2) return "ÉCLAIRCIES";
-  if (code == 3) return "COUVERT";
-  if (code == 45 || code == 48) return "BROUILLARD";
-  if (code >= 51 && code <= 67) return "PLUIE";
-  if (code >= 71 && code <= 77) return "NEIGE";
-  if (code >= 80 && code <= 82) return "AVERSES";
-  if (code >= 85 && code <= 86) return "NEIGE";
-  if (code >= 95) return "ORAGE";
-  return "VARIABLE";
-}
-
-const char *spokenWeather(int code) {
-  if (code == 0) return "soleil";
-  if (code == 1 || code == 2) return "éclaircies";
-  if (code == 3) return "ciel couvert";
-  if (code == 45 || code == 48) return "brouillard";
-  if ((code >= 71 && code <= 77) || code == 85 || code == 86) return "neige";
-  if (code >= 95) return "orage";
-  if (code >= 51 && code <= 82) return "pluie";
-  return "temps variable";
-}
-
-String spokenTemperature(float degrees) {
-  const int value = lroundf(degrees);
-  return String(value < 0 ? "moins " : "") + String(abs(value)) +
-         (abs(value) > 1 ? " degrés" : " degré");
-}
-
 // Deux fois sur trois environ, on s'adresse au proprietaire par son nom.
 bool greetOwner() { return ownerName[0] && esp_random() % 3 != 0; }
 
@@ -2426,20 +2376,6 @@ String withOwner(const String& body, bool wanted, const char* const (&openers)[3
 constexpr const char* kJokeOpeners[3] = {"Écoute ça, @. ", "Tiens, @, une bonne. ", "@, celle-là est pour toi. "};
 constexpr const char* kDetailOpeners[3] = {"Tu savais ça, @ ? ", "Regarde ça, @. ", "@, voilà ce que je sais. "};
 constexpr const char* kReplyOpeners[3] = {"Alors, @. ", "Voilà, @. ", "Écoute, @. "};
-
-String weatherSpeech() {
-  if (weatherCode < 0) return "";
-  String summary = (greetOwner() ? String("Salut ") + ownerName + ". " : String()) + "Actuellement, " + spokenWeather(weatherCode) + ", " +
-                   spokenTemperature(weatherTemperatureC) + ". Vent à " + String(weatherWindKmh, 0) +
-                   " kilomètres à l’heure. ";
-  for (int i = 0; i < weatherForecastCount; ++i) {
-    const auto &day = weatherForecast[i];
-    summary += i == 0 ? "Demain" : i == 1 ? "Après-demain" : "Dans trois jours";
-    summary += String(", ") + spokenWeather(day.code) + ", de " + spokenTemperature(day.lowC) +
-               " à " + spokenTemperature(day.highC) + ". ";
-  }
-  return summary;
-}
 
 void drawAssistantKeyboard(uint16_t green, uint16_t text) {
   fillRoundRect(55, 87, 370, 315, 18, rgb565(8, 20, 24));
@@ -2587,7 +2523,6 @@ void drawMenuPanel(uint16_t green, uint16_t text, uint16_t panel) {
       }
       drawTextCentered(240, 240, "Carte © OpenStreetMap", text, 1);
       drawTextCentered(240, 259, "openstreetmap.org/copyright", text, 0);
-      drawTextCentered(240, 284, "Météo Open-Meteo.com", text, 1);
       char state[80];
       const char* network = WiFi.status() == WL_CONNECTED ? activeWifiSsid() : "Wi-Fi hors ligne";
       const int battery = batteryPercent(batteryVolts);
@@ -2656,39 +2591,6 @@ void drawMenuPanel(uint16_t green, uint16_t text, uint16_t panel) {
     if (jokeAnswer[0]) jokeMaxScroll = drawWrappedText(88, 174, 304, 8, jokeAnswer, text, jokeScroll);
     else drawTextCentered(240, 230, jokeStatus, text, 1);
     drawButton(leftX, bottomY, halfW, bottomH, "ENCORE", green, text);
-    drawButton(rightX, bottomY, halfW, bottomH, "RETOUR", green, text);
-    return;
-  }
-
-  if (appView == AppView::Weather) {
-    drawPanelFrame("MÉTÉO");
-    if (weatherCode >= 0) {
-      char line[64];
-      snprintf(line, sizeof(line), "%.0f °C", weatherTemperatureC);
-      drawTextCentered(240, 126, line, text, 3);
-      drawTextCentered(240, 162, weatherCodeLabel(weatherCode), green, 1);
-      snprintf(line, sizeof(line), "Humidité %d %%    Vent %.0f km/h", weatherHumidity, weatherWindKmh);
-      drawTextCentered(240, 183, line, text, 1);
-      drawLine(88, 209, 392, 209, rgb565(55, 95, 88));
-      if (weatherForecastCount == 0) drawTextCentered(240, 260, "PRÉVISIONS INDISPONIBLES", text, 1);
-      else {
-        drawText(268, 216, "MAX / MIN", green, 0);
-        drawText(354, 216, "PLUIE", green, 0);
-      }
-      for (int i = 0; i < weatherForecastCount; ++i) {
-        const WeatherForecastDay& day = weatherForecast[i];
-        const int y = 236 + i * 31;
-        drawText(88, y, day.date, green, 1);
-        drawText(158, y, weatherCodeLabel(day.code), text, 1);
-        snprintf(line, sizeof(line), "%.0f° / %.0f°", day.highC, day.lowC);
-        drawText(268, y, line, text, 1);
-        snprintf(line, sizeof(line), "%d %%", day.rainPercent);
-        drawText(354, y, line, green, 1);
-      }
-    } else {
-      drawTextCentered(240, 220, weatherStatus, text, 1);
-    }
-    drawButton(leftX, bottomY, halfW, bottomH, "MAJ", green, text);
     drawButton(rightX, bottomY, halfW, bottomH, "RETOUR", green, text);
     return;
   }
@@ -2859,13 +2761,13 @@ void drawAlert(uint16_t text) {
 }
 
 void drawScreenNav(uint16_t green, uint16_t text, uint16_t panel) {
-  const char* labels[] = {"HOME", "RÉGL", "IA", "GAG", "MÉTÉO", "MUSIQUE"};
-  constexpr int width = 58;
+  const char* labels[] = {"HOME", "RÉGL", "IA", "GAG", "MUSIQUE"};
+  constexpr int width = 70;
   constexpr int height = 32;
   constexpr int gap = 4;
-  constexpr int startX = 56;
+  constexpr int startX = 57;
   constexpr int y = 356;
-  for (int i = 0; i < 6; ++i) {
+  for (int i = 0; i < 5; ++i) {
     const int x = startX + i * (width + gap);
     const bool active = static_cast<int>(appView) == i;
     blendRoundRect(x, y, width, height, 12, active ? rgb565(4, 28, 18) : rgb565(1, 10, 10), active ? 232 : 210);
@@ -4263,89 +4165,6 @@ void fetchJoke() {
   Serial.printf("[GEMINI] gag HTTP=%d status=%s history=%d\n", lastJokeHttpCode, jokeStatus, jokeHistoryCount);
 }
 
-void requestWeather() {
-  if (weatherRequested || weatherInProgress) return;
-  requestedWeatherLat = radarLat;
-  requestedWeatherLon = radarLon;
-  weatherCode = -1;
-  cancelVoice();
-  weatherForecastCount = 0;
-  copyFrenchForScreen(weatherStatus, sizeof(weatherStatus), "CHARGEMENT MÉTÉO...");
-  lastWeatherHttpCode = 0;
-  speakWeather = true;
-  weatherRequested = true;
-}
-
-void fetchWeather(double lat, double lon) {
-  if (WiFi.status() != WL_CONNECTED) {
-    copyFrenchForScreen(weatherStatus, sizeof(weatherStatus), "WIFI HORS LIGNE");
-    return;
-  }
-  char url[360];
-  snprintf(url, sizeof(url),
-           "https://api.open-meteo.com/v1/forecast?latitude=%.5f&longitude=%.5f&current=temperature_2m,relative_humidity_2m,wind_speed_10m,weather_code&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max&timezone=auto&forecast_days=4",
-           lat, lon);
-  WiFiClientSecure client;
-  client.setHandshakeTimeout(8);
-  client.setInsecure();
-  HTTPClient http;
-  http.setConnectTimeout(5000);
-  http.setTimeout(12000);
-  if (!http.begin(client, url)) {
-    copyFrenchForScreen(weatherStatus, sizeof(weatherStatus), "CONNEXION IMPOSSIBLE");
-    return;
-  }
-  const int code = http.GET();
-  lastWeatherHttpCode = code;
-  if (code == HTTP_CODE_OK) {
-    JsonDocument response;
-    const String payload = http.getString();
-    const DeserializationError error = deserializeJson(response, payload);
-    JsonObject current = response["current"].as<JsonObject>();
-    if (!error && !current.isNull() && !current["weather_code"].isNull()) {
-      weatherTemperatureC = current["temperature_2m"].as<float>();
-      weatherHumidity = current["relative_humidity_2m"].as<int>();
-      weatherWindKmh = current["wind_speed_10m"].as<float>();
-      weatherCode = current["weather_code"].as<int>();
-      JsonObject daily = response["daily"].as<JsonObject>();
-      JsonArray dates = daily["time"].as<JsonArray>();
-      JsonArray codes = daily["weather_code"].as<JsonArray>();
-      JsonArray highs = daily["temperature_2m_max"].as<JsonArray>();
-      JsonArray lows = daily["temperature_2m_min"].as<JsonArray>();
-      JsonArray rain = daily["precipitation_probability_max"].as<JsonArray>();
-      if (!dates.isNull() && !codes.isNull() && !highs.isNull() && !lows.isNull() && !rain.isNull()) {
-        for (int i = 1; i <= 3; ++i) {
-          if (i >= dates.size() || i >= codes.size() || i >= highs.size() ||
-              i >= lows.size() || i >= rain.size()) break;
-          const char* isoDate = dates[i] | "";
-          if (strlen(isoDate) != 10 || codes[i].isNull() || highs[i].isNull() ||
-              lows[i].isNull() || rain[i].isNull()) break;
-          WeatherForecastDay& day = weatherForecast[weatherForecastCount++];
-          constexpr const char* names[] = {"DIM", "LUN", "MAR", "MER", "JEU", "VEN", "SAM"};
-          struct tm when = {};
-          when.tm_year = atoi(isoDate) - 1900;
-          when.tm_mon = atoi(isoDate + 5) - 1;
-          when.tm_mday = atoi(isoDate + 8);
-          when.tm_hour = 12;
-          mktime(&when);
-          snprintf(day.date, sizeof(day.date), "%s %.2s", names[when.tm_wday % 7], isoDate + 8);
-          day.code = codes[i].as<int>();
-          day.highC = highs[i].as<float>();
-          day.lowC = lows[i].as<float>();
-          day.rainPercent = rain[i].as<int>();
-        }
-      }
-      copyFrenchForScreen(weatherStatus, sizeof(weatherStatus), "MÉTÉO ACTUALISÉE");
-    } else {
-      copyFrenchForScreen(weatherStatus, sizeof(weatherStatus), "RÉPONSE MÉTÉO INVALIDE");
-    }
-  } else {
-    copyFrenchForScreen(weatherStatus, sizeof(weatherStatus), "MÉTÉO INDISPONIBLE");
-  }
-  http.end();
-  Serial.printf("[METEO] HTTP=%d code=%d\n", code, weatherCode);
-}
-
 void saveLocationSettings() {
   if (!prefs.begin("flightdesk", false)) {
     Serial.println("[LOC] NVS ecriture KO");
@@ -4573,21 +4392,6 @@ void handleStatus() {
   doc["joke_http_code"] = lastJokeHttpCode;
   doc["joke_answer"] = jokeAnswer;
   doc["joke_unique_count"] = jokeFingerprintUsed;
-  doc["weather_status"] = weatherStatus;
-  doc["weather_http_code"] = lastWeatherHttpCode;
-  doc["weather_code"] = weatherCode;
-  doc["weather_temperature_c"] = weatherTemperatureC;
-  doc["weather_humidity"] = weatherHumidity;
-  doc["weather_wind_kmh"] = weatherWindKmh;
-  JsonArray forecast = doc["weather_forecast"].to<JsonArray>();
-  for (int i = 0; i < weatherForecastCount; ++i) {
-    JsonObject day = forecast.add<JsonObject>();
-    day["date"] = weatherForecast[i].date;
-    day["code"] = weatherForecast[i].code;
-    day["high_c"] = weatherForecast[i].highC;
-    day["low_c"] = weatherForecast[i].lowC;
-    day["rain_percent"] = weatherForecast[i].rainPercent;
-  }
   doc["setup_portal_active"] = setupPortalActive;
   doc["wifi_trial"] = wifiReconnectAtMs != 0 || wifiTrialStartedMs != 0;
   doc["setup_ap_started"] = setupApStarted;
@@ -5427,10 +5231,6 @@ void serviceVoice() {
     speakDetail = false;
     if (anecdoteAnswer[0]) toggleSpeech(spokenDetail);
   }
-  if (speakWeather && !weatherRequested && !weatherInProgress) {
-    speakWeather = false;
-    if (appView == AppView::Weather && weatherCode >= 0) toggleSpeech(weatherSpeech());
-  }
   // Niveau change pendant qu'un gag arrivait : on redemande au bon niveau.
   if (appView == AppView::Joke && jokeAskedMode != jokeMode && !jokeRequested && !jokeInProgress) requestJoke();
   if (jokeAskedMode == jokeMode && jokeDone.exchange(false) && speakJoke && appView == AppView::Joke) {
@@ -5482,10 +5282,9 @@ void handleTap(uint16_t x, uint16_t y) {
       }
       return;
     }
-    if (appView == AppView::Joke || appView == AppView::Weather) {
+    if (appView == AppView::Joke) {
       if (inRect(x, y, 88, 336, 152, 46)) {
-        if (appView == AppView::Joke) requestJoke();
-        else requestWeather();
+        requestJoke();
       } else if (inRect(x, y, 240, 336, 152, 46)) {
         cancelVoice();
         appView = AppView::Radar;
@@ -5677,23 +5476,20 @@ void handleTap(uint16_t x, uint16_t y) {
   }
 
   if (inBottomNav(x, y)) {
-    if (x < 116) {
+    if (x < 129) {
       appView = AppView::Radar;
       recenterMap();
-    } else if (x < 178) {
+    } else if (x < 203) {
       appView = AppView::Settings;
-    } else if (x < 240) {
+    } else if (x < 277) {
       assistantTarget = followingPlane ? trackedHex : "";
       appView = AppView::Assistant;
       startVoiceQuestion(false);  // le micro s'ouvre avec la fenetre
-    } else if (x < 302) {
+    } else if (x < 351) {
       appView = AppView::Joke;
       requestJoke();
-    } else if (x >= 364) {
-      appView = AppView::Music;
     } else {
-      appView = AppView::Weather;
-      requestWeather();
+      appView = AppView::Music;
     }
     selectedPlane = -1;
     return;
@@ -6057,16 +5853,6 @@ void geminiTestTask(void*) {
       if (!jokeAnswer[0]) fallbackJoke();
       jokeDone = true;
       jokeInProgress = false;
-    } else if (weatherRequested && !weatherInProgress) {
-      const double lat = requestedWeatherLat;
-      const double lon = requestedWeatherLon;
-      weatherInProgress = true;
-      weatherRequested = false;
-      {
-        NetworkLease lease(NetworkWork::Weather);
-        fetchWeather(lat, lon);
-      }
-      weatherInProgress = false;
     } else if (voiceState.load() == SpeechState::Queued) {
       voiceState = SpeechState::Loading;
       {
