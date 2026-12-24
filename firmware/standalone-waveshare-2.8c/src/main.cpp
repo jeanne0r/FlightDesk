@@ -45,6 +45,7 @@
 #include "battery_level.h"
 #include "night_mode.h"
 #include "music.h"
+#include "follow.h"
 #include "remote_log.h"
 #include <esp_core_dump.h>
 #include <esp_ota_ops.h>
@@ -379,7 +380,8 @@ uint32_t trackLastSeenMs = 0;
 char trackedHex[8] = "";
 char trackedCallsign[12] = "";
 bool followingPlane = false;
-bool trackedVisible = false;
+uint32_t followWakeMs = 0;  // la veille ne compte pas comme une perte de signal
+uint32_t followRecenters = 0;
 
 struct PostalPreset {
   const char* code;
@@ -445,8 +447,10 @@ struct LivePlane {
   int distanceKm;
   int altitudeM;
   int speedKmh;
+  int verticalFpm;
   bool enriched;
 };
+LivePlane trackedPlane = {};  // dernière position reçue de l'avion suivi
 
 constexpr int kMaxLivePlanes = 512;
 LivePlane* livePlanes = nullptr;
@@ -1465,22 +1469,22 @@ void updateLivePlanePositions() {
   }
 }
 
+bool isTracked(const LivePlane& p) { return followingPlane && !strcmp(p.hex, trackedHex); }
+
+GeoPoint estimatedPosition(const LivePlane& p, uint32_t now) {
+  return extrapolate(p.lat, p.lon, p.trackDeg, p.speedKmh, p.motionKnown, now - p.sampleMs,
+                     isTracked(p) ? kFollowLostMs : 2 * kTrafficIntervalMs);
+}
+
 void animateLivePlanePositions(uint32_t now, uint32_t stepMs) {
   if (!trafficLive || !livePlanes || mapDragging || radarRangeKm <= 0) return;
   now = millis();
   const float blend = min(1.0f, static_cast<float>(stepMs) / 550.0f);
   for (int i = 0; i < livePlaneCount; ++i) {
     LivePlane& p = livePlanes[i];
-    double lat = p.lat;
-    double lon = p.lon;
-    if (p.motionKnown && p.speedKmh > 0 && p.speedKmh <= 1500 && !(followingPlane && !strcmp(p.hex, trackedHex))) {
-      const uint32_t ageMs = min<uint32_t>(now - p.sampleMs, kTrafficIntervalMs);
-      const double travelKm = p.speedKmh * (static_cast<double>(ageMs) / 3600000.0);
-      const double trackRad = p.trackDeg * DEG_TO_RAD;
-      lat += cos(trackRad) * travelKm / 111.32;
-      const double cosLat = cos(lat * DEG_TO_RAD);
-      if (fabs(cosLat) > 0.01) lon += sin(trackRad) * travelKm / (111.32 * cosLat);
-    }
+    const GeoPoint at = estimatedPosition(p, now);
+    const double lat = at.lat;
+    const double lon = at.lon;
     const double dist = distanceKm(radarLat, radarLon, lat, lon);
     const double bearing = bearingDeg(radarLat, radarLon, lat, lon) * DEG_TO_RAD;
     const double radius = (dist / radarRangeKm) * (kRadarRadius - 26);
@@ -1640,6 +1644,7 @@ TrafficResult fetchTraffic(const TrafficQuery& query) {
                                : ac["alt_geom"].as<double>();
     p.altitudeM = static_cast<int>(round(altitudeFt * 0.3048));
     p.speedKmh = ac["gs"].isNull() ? -1 : static_cast<int>(round(ac["gs"].as<double>() * 1.852));
+    p.verticalFpm = !ac["baro_rate"].isNull() ? ac["baro_rate"].as<int>() : (ac["geom_rate"] | 0);
     p.enriched = false;
     if (count < kMaxLivePlanes) ++count;
   }
@@ -1648,7 +1653,6 @@ TrafficResult fetchTraffic(const TrafficQuery& query) {
 
 void stopFollowing(bool clearTrack = false) {
   followingPlane = false;
-  trackedVisible = false;
   if (clearTrack) {
     trackFirst = 0;
     trackCount = 0;
@@ -1678,8 +1682,7 @@ void expireTraffic(uint32_t now) {
   int kept = 0;
   for (int i = 0; i < livePlaneCount; ++i) {
     const LivePlane& plane = livePlanes[i];
-    if (now - plane.sampleMs >= kPositionTtl) {
-      if (followingPlane && !strcmp(plane.hex, trackedHex)) trackedVisible = false;
+    if (now - plane.sampleMs >= (isTracked(plane) ? kFollowLostMs : kPositionTtl)) {
       if (i == selectedPlane) {
         selectedPlane = -1;
         selectedHex[0] = 0;
@@ -1692,10 +1695,7 @@ void expireTraffic(uint32_t now) {
     ++kept;
   }
   livePlaneCount = kept;
-  if (now - snapshotMs >= kPositionTtl) {
-    trafficLive = false;
-    trackedVisible = false;
-  }
+  if (now - snapshotMs >= (followingPlane ? kFollowLostMs : kPositionTtl)) trafficLive = false;
 }
 
 // Heure suisse, ou -1 tant que l'horloge n'est pas reglee.
@@ -1777,44 +1777,23 @@ void applyTrafficResult() {
   lastTrafficFetchMs = millis();
   if (!result.provider) {
     trafficFetchFailed = true;
-    trackedVisible = false;
     trafficResultReady.store(false);
     return;
   }
 
-  bool recentered = false;
-  if (followingPlane) {
-    trackedVisible = false;
-    for (int i = 0; i < result.count; ++i) {
-      const LivePlane& next = fetchedPlanes[i];
-      if (strcmp(next.hex, trackedHex)) continue;
-      trackedVisible = true;
-      recordTrackPoint(next.lat, next.lon);
-      recentered = next.lat != radarLat || next.lon != radarLon;
-      if (recentered) centerOnTrackedPlane(next.lat, next.lon);
-      break;
-    }
-  }
-  const int count = result.count;
+  int count = result.count;
   const char* provider = result.provider;
   // Retain downloaded details and smooth motion by ICAO identifier.
   for (int i = 0; i < count; ++i) {
     LivePlane& next = fetchedPlanes[i];
-    if (recentered) {
-      updateLivePlanePosition(next, radarLat, radarLon, radarRangeKm, true);
-      next.screenX = next.x;
-      next.screenY = next.y;
-    }
     if (!next.hex[0]) continue;
     for (int old = 0; old < livePlaneCount; ++old) {
       const LivePlane& previous = livePlanes[old];
       if (strcmp(next.hex, previous.hex) != 0) continue;
-      if (!recentered && !(followingPlane && !strcmp(next.hex, trackedHex))) {
-        next.screenX = previous.screenX;
-        next.screenY = previous.screenY;
-        next.x = previous.x;
-        next.y = previous.y;
-      }
+      next.screenX = previous.screenX;
+      next.screenY = previous.screenY;
+      next.x = previous.x;
+      next.y = previous.y;
       if (previous.enriched) {
         copyClean(next.type, sizeof(next.type), previous.type, next.type);
         copyClean(next.registration, sizeof(next.registration), previous.registration, next.registration);
@@ -1830,8 +1809,22 @@ void applyTrafficResult() {
     }
   }
 
+  bool trackedFound = false;
+  LivePlane keptPlane = trackedPlane;
+  for (int i = 0; i < livePlaneCount; ++i) {
+    if (isTracked(livePlanes[i])) keptPlane = livePlanes[i];
+  }
   for (int i = 0; i < count; ++i) {
     livePlanes[i] = fetchedPlanes[i];
+    if (!isTracked(livePlanes[i])) continue;
+    trackedFound = true;
+    trackedPlane = livePlanes[i];
+    recordTrackPoint(trackedPlane.lat, trackedPlane.lon);
+  }
+  // Absent de cette réponse : l'avion suivi continue sur sa lancée jusqu'à kFollowLostMs.
+  if (followingPlane && !trackedFound && keptPlane.hex[0] && millis() - keptPlane.sampleMs < kFollowLostMs) {
+    if (count >= kMaxLivePlanes) count = kMaxLivePlanes - 1;
+    livePlanes[count++] = keptPlane;
   }
   livePlaneCount = count;
   snapshotMs = millis();
@@ -2960,6 +2953,54 @@ void drawAircraftTrack() {
     previousX = x;
     previousY = y;
   }
+  if (!trackCount) return;
+  for (int i = 0; i < aircraftCount(); ++i) {
+    if (isTracked(livePlanes[i])) {
+      drawTrackSegment(previousX, previousY, planeX(i), planeY(i), rgb565(98, 216, 152));
+    }
+  }
+}
+
+// Deux lignes : indicatif et distance de la maison, puis altitude, tendance et vitesse.
+constexpr int kFollowX = 120;
+constexpr int kFollowY = 54;
+constexpr int kFollowW = 240;
+constexpr int kFollowH = 48;
+
+void drawFollowBanner(uint16_t text, uint16_t border) {
+  const uint32_t now = millis();
+  const FollowSignal signal = followSignal(now - trackedPlane.sampleMs);
+  const uint16_t amber = rgb565(255, 190, 90);
+  char line[56];
+  if (signal == FollowSignal::Good) {
+    const GeoPoint at = estimatedPosition(trackedPlane, now);
+    snprintf(line, sizeof(line), "%s À %d KM", trackedCallsign,
+             static_cast<int>(lround(distanceKm(homeLat, homeLon, at.lat, at.lon))));
+  } else {
+    snprintf(line, sizeof(line), "%s %s", signal == FollowSignal::Weak ? "SIGNAL FAIBLE" : "SIGNAL PERDU",
+             trackedCallsign);
+  }
+  fillRoundRect(kFollowX, kFollowY, kFollowW, kFollowH, 13, rgb565(15, 35, 43));
+  drawRoundRect(kFollowX, kFollowY, kFollowW, kFollowH, 13, signal == FollowSignal::Good ? border : amber);
+  drawTextCentered(kRadarCx, kFollowY + 8, line, signal == FollowSignal::Good ? text : amber, 1);
+
+  char altitude[16];
+  char speed[16] = "";
+  snprintf(altitude, sizeof(altitude), "%d M", trackedPlane.altitudeM);
+  if (trackedPlane.speedKmh >= 0) snprintf(speed, sizeof(speed), "%d KM/H", trackedPlane.speedKmh);
+  const int trend = trackedPlane.verticalFpm >= 300 ? 1 : trackedPlane.verticalFpm <= -300 ? -1 : 0;
+  const int gap = 30;  // la flèche de montée ou de descente se place au milieu
+  int x = kRadarCx - (textWidth(altitude, 1) + gap + textWidth(speed, 1)) / 2;
+  drawText(x, kFollowY + 27, altitude, text, 1);
+  x += textWidth(altitude, 1);
+  const uint16_t color = trend > 0 ? rgb565(88, 240, 123) : trend < 0 ? amber : text;
+  for (int i = 0; i < 6; ++i) {
+    const int cx = x + gap / 2;
+    const int y = kFollowY + 30 + (trend > 0 ? i : 5 - i);
+    if (trend) drawLine(cx - i, y, cx + i, y, color);
+  }
+  if (!trend) drawLine(x + gap / 2 - 5, kFollowY + 33, x + gap / 2 + 5, kFollowY + 33, color);
+  drawText(x + gap, kFollowY + 27, speed, text, 1);
 }
 
 void drawAircraftSymbol(int index, uint16_t color, uint16_t accent) {
@@ -3109,11 +3150,7 @@ void drawRadarFrame() {
   }
 
   if (followingPlane && selectedPlane < 0 && !anecdoteOpen && !photoOpen && appView == AppView::Radar) {
-    char tracking[42];
-    snprintf(tracking, sizeof(tracking), "%s %s", trackedVisible ? "SUIVI" : "SIGNAL PERDU", trackedCallsign);
-    fillRoundRect(137, 62, 206, 32, 13, rgb565(15, 35, 43));
-    drawRoundRect(137, 62, 206, 32, 13, softGreen);
-    drawTextCentered(cx, 72, tracking, text, 1);
+    drawFollowBanner(text, softGreen);
   }
   char innerRange[8];
   char outerRange[8];
@@ -3238,7 +3275,7 @@ void leaveSleep() {
   WiFi.setSleep(false);
   lastTrafficFetchMs = lastTrafficAnimationMs = 0;
   wifiLostSinceMs = 0;
-  navActivity = millis();
+  followWakeMs = navActivity = millis();
   expireTraffic(millis());
   drawRadarFrame();
   sleeping = false;
@@ -4331,7 +4368,19 @@ void handleStatus() {
   doc["traffic_updates"] = trafficUpdates;
   doc["following_aircraft"] = followingPlane;
   doc["tracked_callsign"] = trackedCallsign;
-  doc["tracked_visible"] = trackedVisible;
+  if (followingPlane) {
+    const uint32_t age = millis() - trackedPlane.sampleMs;
+    const FollowSignal signal = followSignal(age);
+    doc["follow"]["signal"] = signal == FollowSignal::Good ? "bon" : signal == FollowSignal::Weak ? "faible" : "perdu";
+    doc["follow"]["age_ms"] = age;
+    doc["follow"]["vertical_fpm"] = trackedPlane.verticalFpm;
+    for (int i = 0; i < livePlaneCount; ++i) {
+      if (!isTracked(livePlanes[i])) continue;
+      doc["follow"]["x"] = livePlanes[i].x;
+      doc["follow"]["y"] = livePlanes[i].y;
+    }
+  }
+  doc["follow_recenters"] = followRecenters;
   doc["track_points"] = trackCount;
   doc["brightness"] = brightness.current(nightActive);
   doc["night_mode"] = nightMode.load();
@@ -4499,6 +4548,39 @@ void handleCrash() {
   String body;
   serializeJson(doc, body);
   statusServer.send(200, "application/json", body);
+}
+
+// Copie de l'écran, en RGB565 brut 480x480. Refusée quand un mot de passe est affiché.
+void handleScreen() {
+  if (!frame || wifiOpen || setupPortalActive) {
+    statusServer.send(409, "text/plain", "indisponible");
+    return;
+  }
+  statusServer.setContentLength(kWidth * kHeight * 2);
+  statusServer.send(200, "application/octet-stream", "");
+  statusServer.client().write(reinterpret_cast<uint8_t*>(frame), kWidth * kHeight * 2);
+}
+
+// Pour les essais : /follow?hex=4b1234 (sans hex : l'avion le plus rapide), /follow?do=stop
+void toggleAircraftFollow(const LivePlane& plane);
+void handleFollow() {
+  if (statusServer.arg("do") == "stop") {
+    stopFollowing();
+    statusServer.send(200, "text/plain", "arrete");
+    return;
+  }
+  const String hex = statusServer.arg("hex");
+  int best = -1;
+  for (int i = 0; i < livePlaneCount; ++i) {
+    if (hex.length() ? hex == livePlanes[i].hex : best < 0 || livePlanes[i].speedKmh > livePlanes[best].speedKmh) best = i;
+  }
+  if (best < 0 || sleeping || isTracked(livePlanes[best])) {
+    statusServer.send(409, "text/plain", "avion introuvable, deja suivi, ou veille");
+    return;
+  }
+  const LivePlane plane = livePlanes[best];
+  toggleAircraftFollow(plane);
+  statusServer.send(200, "text/plain", plane.callsign);
 }
 
 // ---- Audio : page de test et commandes (port 8081) ----
@@ -4928,6 +5010,13 @@ void setRadarRange(int rangeKm) {
     prefs.putInt("range", radarRangeKm);
     prefs.end();
   }
+  if (followingPlane) {
+    // Sinon l'avion suivi peut se trouver hors du nouveau rayon et disparaître.
+    const GeoPoint center = followCenter(estimatedPosition(trackedPlane, millis()), trackedPlane.trackDeg,
+                                         trackedPlane.motionKnown, radarRangeKm);
+    radarLat = center.lat;
+    radarLon = center.lon;
+  }
   invalidateLiveData();
   Log.printf("[RADAR] Rayon %d km\n", radarRangeKm);
 }
@@ -5046,6 +5135,34 @@ void centerOnTrackedPlane(double lat, double lon) {
   mapReloadAfterMs = millis() + 250;
 }
 
+void frameTrackedPlane() {
+  const uint32_t now = millis();
+  const GeoPoint center = followCenter(estimatedPosition(trackedPlane, now), trackedPlane.trackDeg,
+                                       trackedPlane.motionKnown && trackedPlane.speedKmh > 0, radarRangeKm);
+  centerOnTrackedPlane(center.lat, center.lon);
+  ++followRecenters;
+  animateLivePlanePositions(now, 1000);  // place les avions d'un coup, en même temps que la carte
+}
+
+// Appelé après chaque réponse du trafic, quand aucune autre requête n'est en cours :
+// changer de centre annulerait la réponse attendue.
+void followAfterTraffic() {
+  if (!followingPlane || mapDragging || !trackedPlane.hex[0]) return;
+  const uint32_t now = millis();
+  if (followSignal(now - trackedPlane.sampleMs) == FollowSignal::Lost) return;
+  const GeoPoint at = estimatedPosition(trackedPlane, now);
+  if (followNeedsRecenter(distanceKm(radarLat, radarLon, at.lat, at.lon), radarRangeKm)) frameTrackedPlane();
+}
+
+void serviceFollowLost() {
+  if (!followingPlane || mapDragging || appView != AppView::Radar || selectedPlane >= 0 || anecdoteOpen ||
+      photoOpen) return;
+  const uint32_t now = millis();
+  if (now - trackedPlane.sampleMs < kFollowHomeMs || now - followWakeMs < kFollowHomeMs) return;
+  Log.printf("[SUIVI] %s perdu, retour maison\n", trackedCallsign);
+  recenterMap();
+}
+
 void toggleAircraftFollow(const LivePlane& plane) {
   if (followingPlane && !strcmp(trackedHex, plane.hex)) {
     stopFollowing();
@@ -5053,11 +5170,12 @@ void toggleAircraftFollow(const LivePlane& plane) {
     stopFollowing(true);
     strlcpy(trackedHex, plane.hex, sizeof(trackedHex));
     strlcpy(trackedCallsign, plane.callsign, sizeof(trackedCallsign));
+    trackedPlane = plane;
     followingPlane = true;
-    trackedVisible = true;
+    followWakeMs = millis();
     recordTrackPoint(plane.lat, plane.lon);
-    centerOnTrackedPlane(plane.lat, plane.lon);
-    updateLivePlanePositions();
+    frameTrackedPlane();
+    Log.printf("[SUIVI] %s\n", trackedCallsign);
     lastTrafficFetchMs = 0;
   }
   selectedPlane = -1;
@@ -5521,7 +5639,7 @@ void handleTap(uint16_t x, uint16_t y) {
     return;
   }
 
-  if (followingPlane && inRect(x, y, 137, 62, 206, 32)) {
+  if (followingPlane && inRect(x, y, kFollowX, kFollowY, kFollowW, kFollowH)) {
     stopFollowing();
     return;
   }
@@ -5598,7 +5716,7 @@ void pollTouch() {
     dragLastY = y;
     mapDragging = false;
     dragCandidate = appView == AppView::Radar && !anecdoteOpen && !photoOpen && selectedPlane < 0 && inRadarCircle(x, y) && !inBottomNav(x, y) &&
-                    !(followingPlane && inRect(x, y, 137, 62, 206, 32));
+                    !(followingPlane && inRect(x, y, kFollowX, kFollowY, kFollowW, kFollowH));
   } else if (down && touchWasDown && dragCandidate) {
     const int totalDx = static_cast<int>(x) - static_cast<int>(touchStartX);
     const int totalDy = static_cast<int>(y) - static_cast<int>(touchStartY);
@@ -6077,6 +6195,8 @@ void setup() {
   statusServer.on("/mots", handleWords);
   statusServer.on("/logs", HTTP_GET, handleLogs);
   statusServer.on("/crash", HTTP_GET, handleCrash);
+  statusServer.on("/screen", HTTP_GET, handleScreen);
+  statusServer.on("/follow", HTTP_GET, handleFollow);
   statusServer.on("/music", HTTP_GET, handleMusic);
   statusServer.on("/audio/tone", HTTP_GET, handleAudioTone);
   statusServer.on("/audio/chime", HTTP_GET, handleAudioChime);
@@ -6221,8 +6341,11 @@ void loop() {
     requestMapFetch();
   }
 
+  const bool trafficReceived = trafficResultReady.load();
   applyTrafficResult();
+  if (trafficReceived) followAfterTraffic();
   expireTraffic(millis());
+  serviceFollowLost();
   applyEnrichedPlane();
   applyAssistantReply();
   serviceVoice();
@@ -6231,7 +6354,6 @@ void loop() {
     requestTrafficFetch();
   } else if (WiFi.status() != WL_CONNECTED && trafficLive) {
     trafficLive = false;
-    trackedVisible = false;
     livePlaneCount = 0;
     selectedPlane = -1;
   }

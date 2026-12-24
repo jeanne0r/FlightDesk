@@ -129,6 +129,12 @@ GPIO44 (depuis le micro, J9 RXD).
 - `/status` contient `git` (commit compilé) pour vérifier quel firmware tourne.
 - `-DFLIGHTDESK_AUDIO=0` désactive l'audio et garde le port série.
 
+## Suivi d'un avion
+
+Toucher un avion puis **SUIVRE**. L'avion glisse sur la carte ; elle se recentre seulement quand il
+approche du bord, avec plus de place devant lui (`include/follow.h`). Sans nouvelle position, il
+continue sur sa lancée : signal faible après 25 s, perdu après 60 s, retour à la maison après 2 min.
+
 ## Journal, plantages et retour arrière
 
 Pages du port 8081, sans mot de passe : à réserver au réseau local.
@@ -137,6 +143,8 @@ Pages du port 8081, sans mot de passe : à réserver au réseau local.
   est coupé).
 - `/crash` : le dernier plantage. `python3 tools/crash.py <ip>` le traduit en lignes de code,
   grâce aux `firmware.elf` gardés dans `.pio/elf` à chaque envoi.
+- `/screen` : copie de l'écran (RGB565 brut, 480 x 480), refusée si le portail Wi-Fi est actif.
+- `/follow?hex=<hex>` suit un avion (sans `hex` : le plus rapide), `/follow?do=stop` arrête.
 - Un firmware reçu par OTA est confirmé après une minute avec l'écran, le Wi-Fi et l'OTA actifs.
   S'il redémarre avant, l'ancien revient. **Ne pas couper le courant pendant cette minute.**
   `/status` : `firmware_pending`, `firmware_slot`, `firmware_rejected`.
