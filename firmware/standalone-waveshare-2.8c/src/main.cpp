@@ -4142,7 +4142,7 @@ void handleAudioPage() {
             "<pre id=o>...</pre><script>"
             "function show(j){document.getElementById('o').textContent=JSON.stringify(j.audio||j,null,1);"
             "var a=j.audio||j;var k=a.clock_lines;document.getElementById('l').textContent="
-            "(k&&k!='libres'&&k!='non teste')?'Son deforme probable : '+k+'. Verifier les fils D+ et D- (voisins sur J9) et le cable USB.':'';"
+            "(k&&k!='libres'&&k!='non teste')?'Horloges audio : '+k+'. Sans effet si le son est bon ; sinon verifier la prise J9 et le cable USB.':'';"
             "document.getElementById('v').textContent=a.volume;document.getElementById('r').value=a.volume;"
             "if(a.wiring_confirmed!==undefined){document.getElementById('w').textContent=a.wiring_confirmed?'Cablage confirme':'Audio desactive : cablage a confirmer';"
             "document.getElementById('c').style.display=a.wiring_confirmed?'none':'block'}}"

@@ -1,4 +1,5 @@
 #include "audio_io.h"
+#include "voice_level.h"
 
 #include <math.h>
 #include <atomic>
@@ -54,9 +55,17 @@ int micChannel = -1;  // -1 = pas encore détecté, 0 = gauche, 1 = droite
 float lastPeakDbfs = -120.0f;
 float lastRmsDbfs = -120.0f;
 float lastEchoGain = 1.0f;
+float lastSpeechDbfs = -120.0f;
 uint32_t lastJobMs = 0;
 uint32_t i2sErrors = 0;
 const char* lastError = "";
+
+// L'INMP441 donne une voix normale vers -55 dBFS : on garde 3 bits de plus (x8) avant de
+// passer en 16 bits. Les niveaux affiches restent ceux du micro, sans ce gain.
+constexpr int kMicPreShift = 3;
+constexpr float kMicPreGain = 1 << kMicPreShift;
+constexpr float kSpeechFloor = 130.0f;  // apres x8, soit -66 dBFS au micro ; bruit de fond vers -73
+constexpr float kSpeechMaxGain = 32.0f; // en plus du x8
 
 float toDbfs(float value) {
   if (value <= 0.0f) return -120.0f;
@@ -211,16 +220,16 @@ size_t readMic(int16_t* dest, size_t count) {
     const int ch = micChannel < 0 ? 0 : micChannel;
     for (size_t i = 0; i < frames && total < count; ++i, ++total) {
       // INMP441 : 24 bits alignés à gauche dans 32 bits.
-      const int32_t s = ioBlock[2 * i + ch] >> 16;
-      const int16_t v = static_cast<int16_t>(constrain(s, -32768, 32767));
-      if (dest) dest[total] = v;
-      const int32_t a = abs(static_cast<int32_t>(v));
+      const int32_t s = ioBlock[2 * i + ch] >> (16 - kMicPreShift);
+      const int32_t v = constrain(s, -32768, 32767);
+      if (dest) dest[total] = static_cast<int16_t>(v);
+      const int32_t a = abs(v);
       if (a > peak) peak = a;
       sumSq += static_cast<double>(v) * v;
     }
   }
-  lastPeakDbfs = toDbfs(static_cast<float>(peak));
-  lastRmsDbfs = total ? toDbfs(static_cast<float>(sqrt(sumSq / total))) : -120.0f;
+  lastPeakDbfs = toDbfs(peak / kMicPreGain);
+  lastRmsDbfs = total ? toDbfs(static_cast<float>(sqrt(sumSq / total)) / kMicPreGain) : -120.0f;
   return total;
 }
 
@@ -304,22 +313,13 @@ void runEcho(uint32_t ms) {
   const size_t want = min<size_t>(kRecordCapacity, kAudioSampleRate * ms / 1000);
   recordedSamples = readMic(recordBuffer, want);
 
-  // Retire la composante continue puis normalise vers ~-3 dBFS (gain max x16).
-  int64_t sum = 0;
-  for (size_t i = 0; i < recordedSamples; ++i) sum += recordBuffer[i];
-  const int16_t dc = recordedSamples ? static_cast<int16_t>(sum / static_cast<int64_t>(recordedSamples)) : 0;
-  int32_t peak = 1;
-  for (size_t i = 0; i < recordedSamples; ++i) {
-    const int32_t v = constrain(recordBuffer[i] - dc, -32768, 32767);
-    recordBuffer[i] = static_cast<int16_t>(v);
-    if (abs(v) > peak) peak = abs(v);
-  }
-  // Gain limité à x4, et aucun gain sous -45 dBFS (évite d'amplifier le bruit de fond).
-  lastEchoGain = toDbfs(static_cast<float>(peak)) < -45.0f ? 1.0f : constrain(23000.0f / peak, 1.0f, 4.0f);
+  const VoiceLevel level = levelVoice(recordBuffer, recordedSamples, kSpeechFloor, kSpeechMaxGain);
+  lastEchoGain = level.gain * kMicPreGain;
+  lastSpeechDbfs = toDbfs(level.speechRms / kMicPreGain);
 
   state = State::Playing;
   writeSilence(150);
-  writeMono(recordBuffer, recordedSamples, lastEchoGain);
+  writeMono(recordBuffer, recordedSamples, 1.0f);
   writeSilence(80);
 }
 
@@ -382,14 +382,10 @@ void audioTask(void*) {
         state = State::Recording;
         const size_t count = readMic(recordBuffer, kAudioSampleRate * 3);
         questionData = nullptr;
-        if (count && !cancelVoice.load() && lastRmsDbfs > -65.0f) {
-          int64_t sum = 0;
-          for (size_t i = 0; i < count; ++i) sum += recordBuffer[i];
-          const int dc = sum / static_cast<int64_t>(count);
-          int peak = 1;
-          for (size_t i = 0; i < count; ++i) peak = max(peak, abs(recordBuffer[i] - dc));
-          const float gain = min(12.0f, 24000.0f / peak);
-          for (size_t i = 0; i < count; ++i) recordBuffer[i] = (recordBuffer[i] - dc) * gain;
+        const VoiceLevel level = levelVoice(recordBuffer, count, kSpeechFloor, kSpeechMaxGain);
+        lastEchoGain = level.gain * kMicPreGain;
+        lastSpeechDbfs = toDbfs(level.speechRms / kMicPreGain);
+        if (count && !cancelVoice.load() && level.speechRms >= kSpeechFloor) {
           const size_t capacity = 4 * ((count * sizeof(int16_t) + 2) / 3) + 1;
           questionData = static_cast<char*>(heap_caps_malloc(capacity, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
           size_t encodedLength = 0;
@@ -555,6 +551,7 @@ void audioFillStatus(JsonObject out) {
   out["mic_channel"] = micChannel < 0 ? "?" : (micChannel == 0 ? "left" : "right");
   out["peak_dbfs"] = roundf(lastPeakDbfs * 10.0f) / 10.0f;
   out["rms_dbfs"] = roundf(lastRmsDbfs * 10.0f) / 10.0f;
+  out["speech_dbfs"] = roundf(lastSpeechDbfs * 10.0f) / 10.0f;
   out["echo_gain"] = roundf(lastEchoGain * 10.0f) / 10.0f;
   out["recorded_ms"] = static_cast<uint32_t>(recordedSamples * 1000 / kAudioSampleRate);
   out["last_job_ms"] = lastJobMs;
