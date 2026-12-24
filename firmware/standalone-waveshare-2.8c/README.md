@@ -151,6 +151,13 @@ quand la charge démarre (saut de tension de la batterie) ou avec un doigt gard�
 Seul l'interrupteur de la batterie coupe vraiment le courant.
 `/power?do=off&test=20` éteint puis rallume au bout de 20 s.
 
+## Réglages depuis un téléphone
+
+**RÉGL → QR CODE** ouvre `http://<ip>:8081` sur un téléphone du même Wi-Fi : nom, code postal, rayon,
+alertes, luminosité et volume de jour et de nuit, rotation, veille, voix, gags et prononciation.
+Chaque changement est appliqué tout de suite. La page n'a pas de mot de passe : toute personne sur le
+Wi-Fi peut l'ouvrir. Le Wi-Fi et la clé Gemini restent dans **RÉGL → WI-FI ET IA**.
+
 ## Suivi d'un avion
 
 Toucher un avion puis **SUIVRE**. L'avion glisse sur la carte ; elle se recentre seulement quand il
