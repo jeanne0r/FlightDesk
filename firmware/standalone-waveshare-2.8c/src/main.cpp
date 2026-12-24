@@ -50,6 +50,7 @@
 #include "french_date.h"
 #include "music.h"
 #include "world_airports.h"
+#include <mbedtls/platform.h>
 #include "charge_detector.h"
 #include "world_clock.h"
 #include "world_view.h"
@@ -4738,6 +4739,7 @@ void handleStatus() {
   }
   doc["range_km"] = radarRangeKm;
   doc["npa"] = currentPostal;
+  doc["heap_low"] = heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
   if (rtcOffMarker == kNetworkMarker) {  // dernier arret : 1 chargeur, 2 doigt, 3 essai
     doc["off_wake"] = rtcOffWake;
     doc["off_s"] = rtcOffSeconds;
@@ -6696,6 +6698,17 @@ void serviceFirmwareCheck(uint32_t now) {
   }
 }
 
+// Une connexion TLS demande deux blocs de 17 Ko d'un seul tenant. En RAM interne fragmentee ils
+// finissent par manquer, et tout le HTTPS echoue jusqu'au redemarrage : ils vont en PSRAM.
+void* tlsCalloc(size_t count, size_t size) {
+  if (count && size > SIZE_MAX / count) return nullptr;
+  if (count * size >= 4096) {
+    if (void* block = heap_caps_calloc(count, size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)) return block;
+  }
+  return heap_caps_calloc(count, size, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+}
+void tlsFree(void* block) { heap_caps_free(block); }
+
 // Releve brut de la batterie, en millivolts.
 int batteryMillivolts() {
   uint32_t total = 0;
@@ -6746,6 +6759,7 @@ void sleepWhileOff() {
 void setup() {
   ensureFullReset();
   sleepWhileOff();
+  mbedtls_platform_set_calloc_free(tlsCalloc, tlsFree);
   if (networkMarker == kNetworkMarker) {
     previousNetworkStage = networkStage;
     previousUptimeS = rtcUptimeS;
