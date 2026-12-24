@@ -6334,7 +6334,7 @@ void loop() {
     printStatus();
   }
 
-  if ((!mapReady || mapDirty) && !mapDragging && WiFi.status() == WL_CONNECTED && now - bootMs >= 6000 &&
+  if ((!mapReady || mapDirty) && !mapFetchRequested && !mapFetchInProgress && !mapDragging && WiFi.status() == WL_CONNECTED && now - bootMs >= 6000 &&
       (mapReloadAfterMs == 0 || now >= mapReloadAfterMs) &&
       (lastMapFetchMs == 0 || mapDirty || now - lastMapFetchMs >= 60000)) {
     lastMapFetchMs = now;
