@@ -67,6 +67,9 @@ ou rare à moins de 50 km. Toucher le bandeau ouvre la fiche. Un appareil n’al
 qu’une fois par heure. Le carillon se tait de 22 h à 7 h. L’alerte attend que le radar
 soit affiché et libre, se limite au rayon choisi et ne fonctionne pas en veille.
 
+**NUIT 22 H - 7 H** passe à une luminosité et un volume de nuit (10 % et 5 % au départ).
+Pendant la nuit, **RÉGL** affiche et règle ces valeurs-là, sans toucher à celles du jour.
+
 **PROPRIÉTAIRE** ouvre le clavier. Le nom s’affiche au démarrage et dans **RÉGL → INFO**.
 Il est envoyé à Gemini, qui l’emploie environ deux fois sur trois dans les gags, les
 réponses et les détails. Si Gemini l’oublie,

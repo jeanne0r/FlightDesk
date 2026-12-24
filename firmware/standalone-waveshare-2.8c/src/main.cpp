@@ -43,6 +43,7 @@
 #include "aircraft_icon.h"
 #include "alert_rules.h"
 #include "battery_level.h"
+#include "night_mode.h"
 
 namespace {
 
@@ -302,7 +303,10 @@ constexpr int kPhotoW = 106;
 constexpr int kPhotoH = 70;
 constexpr int kPhotoZoomW = 336;
 constexpr int kPhotoZoomH = 224;
-uint8_t backlightPercent = 78;
+DayNightLevel brightness{78, 10};
+DayNightLevel volume{25, 5};
+std::atomic<bool> nightMode{true};  // 22 h a 7 h
+bool nightActive = false;
 int screenRotation = 0;             // degres, sens horaire
 FrameRotation screenTransform(480, 0);
 bool rotationOpen = false;
@@ -1703,6 +1707,17 @@ void expireTraffic(uint32_t now) {
   }
 }
 
+// Heure suisse, ou -1 tant que l'horloge n'est pas reglee.
+int localHour() {
+  const time_t now = time(nullptr);
+  if (now < 1700000000) return -1;
+  setenv("TZ", "CET-1CEST,M3.5.0,M10.5.0/3", 1);
+  tzset();
+  struct tm clock = {};
+  localtime_r(&now, &clock);
+  return clock.tm_hour;
+}
+
 bool radarIsFree() {
   return appView == AppView::Radar && selectedPlane < 0 && !anecdoteOpen && !photoOpen && !sleeping &&
          !mapDragging && !capturing && !speechBusy();
@@ -1714,13 +1729,8 @@ bool alertVisible() {
 
 // Le carillon se tait de 22 h a 7 h, et tant que l'heure n'est pas connue.
 bool alertSoundAllowed() {
-  const time_t now = time(nullptr);
-  if (alertMode != 2 || now < 1700000000) return false;
-  setenv("TZ", "CET-1CEST,M3.5.0,M10.5.0/3", 1);
-  tzset();
-  struct tm clock = {};
-  localtime_r(&now, &clock);
-  return clock.tm_hour >= 7 && clock.tm_hour < 22;
+  const int hour = localHour();
+  return alertMode == 2 && hour >= 0 && !isNightHour(hour);
 }
 
 // Apres chaque releve : garde l'appareil le plus important, puis le plus proche.
@@ -2555,7 +2565,8 @@ void drawMenuPanel(uint16_t green, uint16_t text, uint16_t panel) {
                             vaudNumbers.load() ? "VAUDOIS" : "FRANÇAIS", rotation,
                             autoSleep.load() ? "VEILLE 5 MIN" : "SANS VEILLE", "PROPRIÉTAIRE"};
     for (int i = 0; i < 8; ++i) drawButton(i % 2 ? rightX : leftX, 130 + i / 2 * 41, halfW, 36, labels[i], green, text);
-    drawButton(leftX, 294, 304, 36, alertMode == 2 ? "ALERTES AVEC SON" : alertMode == 1 ? "ALERTES SANS SON" : "SANS ALERTE", green, text);
+    drawButton(leftX, 294, halfW, 36, alertMode == 2 ? "ALERTES + SON" : alertMode == 1 ? "ALERTES MUETTES" : "SANS ALERTE", green, text);
+    drawButton(rightX, 294, halfW, 36, nightMode.load() ? "NUIT 22 H - 7 H" : "SANS NUIT", green, text);
     drawButton(166, bottomY, halfW, bottomH, "RETOUR", green, text);
     return;
   }
@@ -2616,10 +2627,11 @@ void drawMenuPanel(uint16_t green, uint16_t text, uint16_t panel) {
       snprintf(range, sizeof(range), "%d km", ranges[i]);
       drawTextCentered(x + 35, 226, range, active ? green : text, 1);
     }
-    char level[24];
+    char level[32];
     for (int i = 0; i < 2; ++i) {
       const int y = 256 + i * 42;
-      snprintf(level, sizeof(level), i ? "VOLUME %u %%" : "LUMINOSITÉ %u %%", i ? audioVolume() : backlightPercent);
+      snprintf(level, sizeof(level), "%s%s %u %%", i ? "VOLUME" : "LUMINOSITÉ", nightActive ? " NUIT" : "",
+               (i ? volume : brightness).current(nightActive));
       drawTextCentered(240, y + 12, level, text, 1);
       drawButton(88, y, 62, 37, "-", green, text);
       drawButton(330, y, 62, 37, "+", green, text);
@@ -3227,7 +3239,7 @@ void drawRadarFrame() {
 }
 
 void applyBacklight() {
-  ledcWrite(1, sleeping ? 0 : (1023U * backlightPercent + 50) / 100);
+  ledcWrite(1, sleeping ? 0 : (1023U * brightness.current(nightActive) + 50) / 100);
 }
 
 void initBacklight() {
@@ -3237,14 +3249,37 @@ void initBacklight() {
 }
 
 void changeBrightness(int offset) {
-  const int next = constrain(static_cast<int>(backlightPercent) + offset, 10, 100);
-  if (next == backlightPercent) return;
-  backlightPercent = next;
+  // La nuit, des pas plus fins et un minimum plus bas.
+  if (!brightness.adjust(nightActive, nightActive ? offset / 2 : offset, nightActive ? 5 : 10)) return;
   applyBacklight();
   if (prefs.begin("flightdesk", false)) {
-    prefs.putUChar("brightness", backlightPercent);
+    prefs.putUChar("brightness", brightness.day);
+    prefs.putUChar("bright_night", brightness.night);
     prefs.end();
   }
+}
+
+void saveVolume() {
+  audioSetVolume(volume.current(nightActive));
+  Preferences volumePrefs;
+  if (volumePrefs.begin("audio", false)) {
+    volumePrefs.putUChar("volume", volume.day);
+    volumePrefs.putUChar("volume_night", volume.night);
+    volumePrefs.end();
+  }
+}
+
+// Passe des valeurs de jour a celles de nuit, sans rien enregistrer.
+void serviceNight(uint32_t now) {
+  static uint32_t lastMs = 0;
+  if (lastMs && now - lastMs < 5000) return;
+  lastMs = now;
+  const int hour = localHour();
+  const bool active = nightMode.load() && hour >= 0 && isNightHour(hour);
+  if (active == nightActive) return;
+  nightActive = active;
+  applyBacklight();
+  audioSetVolume(volume.current(nightActive));
 }
 
 // Veille : l'ecran s'eteint, le radar et les telechargements s'arretent, le Wi-Fi et le
@@ -4283,7 +4318,9 @@ void loadLocationSettings() {
   const int savedRange = prefs.getInt("range", 50);
   radarRangeKm = (savedRange == 20 || savedRange == 50 || savedRange == 100 || savedRange == 250)
                      ? savedRange : 50;
-  backlightPercent = constrain(static_cast<int>(prefs.getUChar("brightness", 78)), 10, 100);
+  brightness.day = constrain(static_cast<int>(prefs.getUChar("brightness", 78)), 10, 100);
+  brightness.night = constrain(static_cast<int>(prefs.getUChar("bright_night", 10)), 5, 100);
+  nightMode.store(prefs.getBool("night_mode", true));
   setScreenRotation(prefs.getUShort("rotation", 0), false);
   jokeMode.store(min<int>(prefs.getUChar("joke_mode", prefs.getBool("trash_jokes", false) ? 2 : 0), 3));
   openAssistant.store(prefs.getBool("open_assistant", true));
@@ -4415,7 +4452,9 @@ void handleStatus() {
   doc["tracked_callsign"] = trackedCallsign;
   doc["tracked_visible"] = trackedVisible;
   doc["track_points"] = trackCount;
-  doc["brightness"] = backlightPercent;
+  doc["brightness"] = brightness.current(nightActive);
+  doc["night_mode"] = nightMode.load();
+  doc["night_active"] = nightActive;
   doc["rotation"] = screenRotation;
   doc["frame_ms"] = frameMs;
   doc["present_ms"] = presentMs;
@@ -4655,12 +4694,8 @@ void handleAudioVoice() {
 
 void handleAudioVolume() {
   if (statusServer.hasArg("v")) {
-    audioSetVolume(static_cast<uint8_t>(constrain(statusServer.arg("v").toInt(), 0, 100)));
-    Preferences audioPrefs;
-    if (audioPrefs.begin("audio", false)) {
-      audioPrefs.putUChar("volume", audioVolume());
-      audioPrefs.end();
-    }
+    (nightActive ? volume.night : volume.day) = constrain(statusServer.arg("v").toInt(), 0, 100);
+    saveVolume();
   }
   sendAudioResult(true);
 }
@@ -4684,7 +4719,9 @@ void handleAudioConfirm() {
 void loadAudioSettings() {
   Preferences audioPrefs;
   if (audioPrefs.begin("audio", true)) {
-    audioSetVolume(audioPrefs.getUChar("volume", 25));
+    volume.day = min<int>(audioPrefs.getUChar("volume", 25), 100);
+    volume.night = min<int>(audioPrefs.getUChar("volume_night", min<int>(volume.day, 5)), 100);
+    audioSetVolume(volume.current(nightActive));
     audioPrefs.end();
   }
 }
@@ -5305,12 +5342,7 @@ void serviceVoice() {
 }
 
 void changeVolume(int delta) {
-  audioSetVolume(constrain(int(audioVolume()) + delta, 0, 100));
-  Preferences volumePrefs;
-  if (volumePrefs.begin("audio", false)) {
-    volumePrefs.putUChar("volume", audioVolume());
-    volumePrefs.end();
-  }
+  if (volume.adjust(nightActive, delta, 0)) saveVolume();
 }
 
 void openPlane(int plane) {
@@ -5384,7 +5416,11 @@ void handleTap(uint16_t x, uint16_t y) {
       }
       if (preferencesOpen) {
         if (inRect(x, y, 166, 336, 148, 46)) { preferencesOpen = false; return; }
-        if (inRect(x, y, 88, 294, 304, 36)) {
+        if (inRect(x, y, 244, 294, 148, 36)) {
+          togglePreference(nightMode, "night_mode");
+          return;
+        }
+        if (inRect(x, y, 88, 294, 148, 36)) {
           alertMode = (alertMode + 2) % 3;  // son, sans son, aucune
           if (prefs.begin("flightdesk", false)) {
             prefs.putUChar("alert_mode", alertMode);
@@ -6151,6 +6187,7 @@ void readBattery(uint32_t now) {
 void loop() {
   const uint32_t now = millis();
   readBattery(now);
+  serviceNight(now);
   rtcUptimeS = now / 1000;
   statusServer.handleClient();
   serviceAudioStart(now);
