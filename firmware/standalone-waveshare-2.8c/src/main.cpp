@@ -18,6 +18,8 @@
 #include "speech_stream.h"
 #include "voice_resampler.h"
 #include "rotate_frame.h"
+#include "frame_tiles.h"
+#include "map_scale.h"
 
 #include "driver/spi_master.h"
 #include "esp_heap_caps.h"
@@ -330,6 +332,7 @@ constexpr uint32_t kSleepAfterMs = 5 * 60 * 1000;
 bool sleeping = false;
 float batteryVolts = 0;
 uint32_t lastActivityMs = 0;
+uint32_t tilesSent = 0;  // carreaux envoyes par image, sur 900
 uint32_t frameMs = 0, presentMs = 0;  // durees moyennes d'une image et de son envoi
 std::atomic<uint8_t> jokeMode{0};  // 0 doux, 1 modere, 2 trash, 3 cochon
 bool preferencesOpen = false;
@@ -888,8 +891,14 @@ uint16_t rgb565(uint8_t r, uint8_t g, uint8_t b) {
   return static_cast<uint16_t>(((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3));
 }
 
+// Carreaux touches par le dessin en cours. Tout ce qui ecrit dans `frame` passe par
+// putPixel ou blendPixel, sauf la construction du fond, qui redessine tout.
+TileSet drawnTiles, previousTiles;
+bool redrawAll = true;
+
 void putPixel(int x, int y, uint16_t color) {
   if (x < 0 || x >= kWidth || y < 0 || y >= kHeight) return;
+  drawnTiles.mark(x, y);
   frame[y * kWidth + x] = color;
 }
 
@@ -909,6 +918,7 @@ uint16_t blend565(uint16_t dst, uint16_t src, uint8_t alpha) {
 void blendPixel(int x, int y, uint16_t color, uint8_t alpha) {
   if (x < 0 || x >= kWidth || y < 0 || y >= kHeight) return;
   const int index = y * kWidth + x;
+  drawnTiles.mark(x, y);
   frame[index] = blend565(frame[index], color, alpha);
 }
 
@@ -1075,9 +1085,11 @@ void blendRoundRect(int x, int y, int w, int h, int radius, uint16_t color, uint
   }
 }
 
+int mapDrawSide = kWidth;  // cote de l'image carree ou les tuiles sont assemblees
+
 void putMapPixel(int x, int y, uint16_t color) {
-  if (!mapDrawTarget || x < 0 || x >= kWidth || y < 0 || y >= kHeight) return;
-  mapDrawTarget[y * kWidth + x] = color;
+  if (!mapDrawTarget || x < 0 || x >= mapDrawSide || y < 0 || y >= mapDrawSide) return;
+  mapDrawTarget[y * mapDrawSide + x] = color;
 }
 
 uint16_t radarTint(uint16_t rgb) {
@@ -1101,10 +1113,10 @@ int pngDrawTile(PNGDRAW* draw) {
   static uint16_t line[256];
   png.getLineAsRGB565(draw, line, PNG_RGB565_LITTLE_ENDIAN, 0x00000000);
   const int y = pngTileScreenY + draw->y;
-  if (y < 0 || y >= kHeight) return 1;
+  if (y < 0 || y >= mapDrawSide) return 1;
   for (int x = 0; x < draw->iWidth; ++x) {
     const int sx = pngTileScreenX + x;
-    if (sx < 0 || sx >= kWidth) continue;
+    if (sx < 0 || sx >= mapDrawSide) continue;
     putMapPixel(sx, y, radarTint(line[x]));
   }
   return 1;
@@ -1133,6 +1145,11 @@ int zoomForRange(double lat, int rangeKm, int radiusPx) {
   int zoom = static_cast<int>(round(log(target) / log(2.0)));
   return constrain(zoom, 6, 13);
 }
+
+// Rayon, en pixels, de la distance choisie sur le radar.
+constexpr int kPlotRadius = kRadarRadius - 26;
+
+double mapScale(double lat, int zoom) { return mapPixelsPerRadarPixel(lat, zoom, radarRangeKm, kPlotRadius); }
 
 bool fetchTilePng(int z, int x, int y, int screenX, int screenY) {
   NetworkLease lease(NetworkWork::MapTile);
@@ -1226,16 +1243,25 @@ void fetchMapTiles() {
   const double centerLat = radarLat;
   const double centerLon = radarLon;
   const int zoom = zoomForRange(centerLat, radarRangeKm, kRadarRadius);
-  mapDrawTarget = mapFetchFrame;
-  clearMapFrame(mapDrawTarget);
-  const double centerX = lonToPixelX(centerLon, zoom);
-  const double centerY = latToPixelY(centerLat, zoom);
-  const double topLeftX = centerX - kRadarCx;
-  const double topLeftY = centerY - kRadarCy;
+  const double scale = mapScale(centerLat, zoom);
+  const int side = 2 * (static_cast<int>(ceil(kMapRadius * scale)) + 2);
+  uint16_t* assembled = static_cast<uint16_t*>(heap_caps_malloc(side * side * sizeof(uint16_t),
+                                                                MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+  if (!assembled) {
+    Log.printf("[MAP] Memoire insuffisante, cote %d\n", side);
+    mapFetchInProgress = false;
+    return;
+  }
+  const uint16_t background = rgb565(2, 5, 3);
+  for (int i = 0; i < side * side; ++i) assembled[i] = background;
+  mapDrawSide = side;
+  mapDrawTarget = assembled;
+  const double topLeftX = lonToPixelX(centerLon, zoom) - side / 2;
+  const double topLeftY = latToPixelY(centerLat, zoom) - side / 2;
   const int minTileX = floor(topLeftX / 256.0);
   const int minTileY = floor(topLeftY / 256.0);
-  const int maxTileX = floor((topLeftX + kWidth) / 256.0);
-  const int maxTileY = floor((topLeftY + kHeight) / 256.0);
+  const int maxTileX = floor((topLeftX + side) / 256.0);
+  const int maxTileY = floor((topLeftY + side) / 256.0);
   int ok = 0;
   int total = 0;
   Log.printf("[MAP] Fetch OSM z=%d center=%.5f,%.5f npa=%s\n", zoom, centerLat, centerLon, currentPostal);
@@ -1244,6 +1270,10 @@ void fetchMapTiles() {
       if (startedGeneration != mapGeneration || mapDragging) break;
       const int screenX = static_cast<int>(round(tx * 256.0 - topLeftX));
       const int screenY = static_cast<int>(round(ty * 256.0 - topLeftY));
+      // Un coin du carre peut etre entierement hors du disque.
+      const int nearX = constrain(side / 2, screenX, screenX + 255) - side / 2;
+      const int nearY = constrain(side / 2, screenY, screenY + 255) - side / 2;
+      if (nearX * nearX + nearY * nearY > (side / 2) * (side / 2)) continue;
       ++total;
       if (fetchTilePng(zoom, tx, ty, screenX, screenY)) {
         ++ok;
@@ -1254,6 +1284,11 @@ void fetchMapTiles() {
   }
   lastMapTilesLoaded = ok;
   lastMapTilesRequested = total;
+  mapDrawTarget = nullptr;
+  if (ok > 0 && startedGeneration == mapGeneration && !mapDragging) {
+    resampleMap(assembled, side, mapFetchFrame, kWidth, scale, kMapRadius, background);
+  }
+  heap_caps_free(assembled);
   if (ok > 0 && startedGeneration == mapGeneration && !mapDragging) {
     uint16_t* oldFrame = mapFrame;
     mapFrame = mapFetchFrame;
@@ -1262,7 +1297,6 @@ void fetchMapTiles() {
     mapDirty = false;
     radarBaseDirty = true;
   }
-  mapDrawTarget = nullptr;
   mapFetchInProgress = false;
   Log.printf("[MAP] Tiles %d/%d ready=%d\n", ok, total, mapReady);
 }
@@ -1443,7 +1477,7 @@ bool updateLivePlanePosition(LivePlane& p, double centerLat, double centerLon, i
   const double dist = distanceKm(centerLat, centerLon, p.lat, p.lon);
   if (dist > range && !tracked) return false;
   const double bearing = bearingDeg(centerLat, centerLon, p.lat, p.lon);
-  const double posR = (dist / range) * (kRadarRadius - 26);
+  const double posR = (dist / range) * (kPlotRadius);
   p.x = kRadarCx + static_cast<int>(sin(bearing * DEG_TO_RAD) * posR);
   p.y = kRadarCy - static_cast<int>(cos(bearing * DEG_TO_RAD) * posR);
   p.distanceKm = static_cast<int>(round(dist));
@@ -1490,7 +1524,7 @@ void animateLivePlanePositions(uint32_t now, uint32_t stepMs) {
     const double lon = at.lon;
     const double dist = distanceKm(radarLat, radarLon, lat, lon);
     const double bearing = bearingDeg(radarLat, radarLon, lat, lon) * DEG_TO_RAD;
-    const double radius = (dist / radarRangeKm) * (kRadarRadius - 26);
+    const double radius = (dist / radarRangeKm) * (kPlotRadius);
     const float targetX = kRadarCx + sin(bearing) * radius;
     const float targetY = kRadarCy - cos(bearing) * radius;
     p.screenX += (targetX - p.screenX) * blend;
@@ -2840,29 +2874,55 @@ void buildRadarAngleBins() {
   }
 }
 
+// Ne visite que les carreaux que le secteur lumineux peut toucher.
 void blendRadarSweep(int cx, int cy, int radius, float angleDeg, uint16_t color) {
   if (!radarAngleBins) return;
+  struct TileAngle { float middle, reach; };
+  static TileAngle* angles = static_cast<TileAngle*>(heap_caps_malloc(
+      sizeof(TileAngle) * kTilesPerSide * kTilesPerSide, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+  if (!angles) return;
+  static uint8_t strength[kSweepTrailBins + 1];
+  static bool ready = false;
+  if (!ready) {
+    for (int row = 0; row < kTilesPerSide; ++row) {
+      for (int column = 0; column < kTilesPerSide; ++column) {
+        const float dx = column * kTileSize + 7.5f - cx, dy = row * kTileSize + 7.5f - cy;
+        const float distance = sqrtf(dx * dx + dy * dy);
+        TileAngle& t = angles[row * kTilesPerSide + column];
+        t.middle = atan2f(dy, dx) / DEG_TO_RAD;
+        t.reach = distance > radius + 12 ? -1000.0f : distance < 13 ? 360.0f : asinf(12.0f / distance) / DEG_TO_RAD;
+      }
+    }
+    for (int lag = 0; lag <= kSweepTrailBins; ++lag) {
+      const float angular = 1.0f - static_cast<float>(lag) / kSweepTrailBins;
+      strength[lag] = lroundf(240.0f * angular * angular);  // 30 en huitiemes
+    }
+    ready = true;
+  }
+  constexpr float kBinDeg = 360.0f / kSweepBins;
+  const float halfTrail = (kSweepTrailBins / 2.0f + 1.0f) * kBinDeg;
+  const float sector = angleDeg - kSweepTrailBins * kBinDeg / 2.0f;
   const uint8_t headBin = angleToBin(angleDeg);
   const int rr = radius * radius;
-  const int inner = 15 * 15;
-  for (int y = cy - radius; y <= cy + radius; y += 2) {
-    for (int x = cx - radius; x <= cx + radius; x += 2) {
-      const int dx = x - cx;
-      const int dy = y - cy;
-      const int d2 = dx * dx + dy * dy;
-      if (d2 > rr || d2 < inner) continue;
-      const uint8_t pixelBin = radarAngleBins[y * kWidth + x];
-      if (pixelBin == 0xFF) continue;
-      const uint8_t lag = static_cast<uint8_t>((headBin + kSweepBins - pixelBin) % kSweepBins);
-      if (lag > kSweepTrailBins) continue;
-
-      const float angular = 1.0f - static_cast<float>(lag) / static_cast<float>(kSweepTrailBins);
-      const float radial = 0.35f + 0.65f * (static_cast<float>(d2) / rr);
-      const uint8_t alpha = static_cast<uint8_t>(4 + 30.0f * angular * angular * radial);
-      blendPixel(x, y, color, alpha);
-      blendPixel(x + 1, y, color, alpha);
-      blendPixel(x, y + 1, color, alpha);
-      blendPixel(x + 1, y + 1, color, alpha);
+  for (int tile = 0; tile < kTilesPerSide * kTilesPerSide; ++tile) {
+    const float gap = fabsf(remainderf(angles[tile].middle - sector, 360.0f));
+    if (gap > halfTrail + angles[tile].reach) continue;
+    const int left = tile % kTilesPerSide * kTileSize, top = tile / kTilesPerSide * kTileSize;
+    for (int y = top; y < top + kTileSize; y += 2) {
+      for (int x = left; x < left + kTileSize; x += 2) {
+        const uint8_t pixelBin = radarAngleBins[y * kWidth + x];
+        if (pixelBin == 0xFF) continue;
+        const int lag = (headBin + kSweepBins - pixelBin) % kSweepBins;
+        if (lag > kSweepTrailBins) continue;
+        const int d2 = (x - cx) * (x - cx) + (y - cy) * (y - cy);
+        if (d2 > rr) continue;
+        const float radial = 0.35f + 0.65f * d2 / rr;
+        const uint8_t alpha = static_cast<uint8_t>(4 + strength[lag] * 0.125f * radial);
+        blendPixel(x, y, color, alpha);
+        blendPixel(x + 1, y, color, alpha);
+        blendPixel(x, y + 1, color, alpha);
+        blendPixel(x + 1, y + 1, color, alpha);
+      }
     }
   }
 }
@@ -2956,7 +3016,7 @@ void drawAircraftTrack() {
     const TrackPoint& p = trackPoints[(trackFirst + i) % kTrackCapacity];
     const double distance = distanceKm(radarLat, radarLon, p.lat, p.lon);
     const double bearing = bearingDeg(radarLat, radarLon, p.lat, p.lon) * DEG_TO_RAD;
-    const double radius = (distance / radarRangeKm) * (kRadarRadius - 26);
+    const double radius = (distance / radarRangeKm) * (kPlotRadius);
     const int x = static_cast<int>(round(kRadarCx + sin(bearing) * radius));
     const int y = static_cast<int>(round(kRadarCy - cos(bearing) * radius));
     if (i && !p.gap) {
@@ -3068,21 +3128,47 @@ void drawAircraftSymbol(int index, uint16_t color, uint16_t accent) {
   stroke(-length + 2, -length / 3, -length + 3, length / 3);
 }
 
-// Le coeur 0 calcule une bande sur deux ; seule la boucle principale parle a l'ecran.
-constexpr int kStripRows = 8;
+// Le coeur 0 calcule une moitie de chaque rangee ; seule la boucle principale parle a l'ecran.
+constexpr int kStripRows = kTileSize / 2;
 uint16_t* rotationStrips[2] = {};
 TaskHandle_t rotationTask = nullptr, rotationOwner = nullptr;
+struct TileRun { int x, width; };
+TileRun tileRuns[kTilesPerSide];
+volatile int tileRunCount = 0;
 volatile int rotationTop = 0;
+TileFootprints* tileFootprints = nullptr;
+bool footprintsReady = false;
+
+void rotateRuns(uint16_t* out, int top) {
+  for (int i = 0; i < tileRunCount; ++i) {
+    screenTransform.block(frame, out, tileRuns[i].x, tileRuns[i].width, top, kStripRows);
+    out += tileRuns[i].width * kStripRows;
+  }
+}
+
+void sendRuns(const uint16_t* strip, int top) {
+  for (int i = 0; i < tileRunCount; ++i) {
+    esp_lcd_panel_draw_bitmap(lcdPanel, tileRuns[i].x, top, tileRuns[i].x + tileRuns[i].width, top + kStripRows, strip);
+    strip += tileRuns[i].width * kStripRows;
+  }
+}
 
 void rotationWorker(void*) {
   for (;;) {
     ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
-    screenTransform.strip(frame, rotationStrips[1], rotationTop, kStripRows);
+    rotateRuns(rotationStrips[1], rotationTop);
     xTaskNotifyGive(rotationOwner);
   }
 }
 
 bool prepareRotation() {
+  if (!footprintsReady) {
+    if (!tileFootprints) tileFootprints = static_cast<TileFootprints*>(heap_caps_malloc(
+        sizeof(TileFootprints), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    if (!tileFootprints) return false;
+    tileFootprints->build(screenTransform);
+    footprintsReady = true;
+  }
   if (rotationTask) return true;
   for (auto& strip : rotationStrips) {
     if (!strip) strip = static_cast<uint16_t*>(heap_caps_malloc(kWidth * kStripRows * sizeof(uint16_t),
@@ -3093,20 +3179,36 @@ bool prepareRotation() {
   return xTaskCreatePinnedToCore(rotationWorker, "rotation", 3072, nullptr, 2, &rotationTask, 0) == pdPASS;
 }
 
-void presentFrame() {
+// Envoie les carreaux modifies, ou toute l'image sans `changed`.
+void presentFrame(const TileSet* changed = nullptr) {
   const uint32_t started = millis();
-  if (!screenRotation || !prepareRotation()) {
+  int sent = 0;
+  if (!changed) redrawAll = true;  // image dessinee hors du radar : la suivante repart de zero
+  if (!prepareRotation()) {
     esp_lcd_panel_draw_bitmap(lcdPanel, 0, 0, kWidth, kHeight, frame);
+    sent = kTilesPerSide * kTilesPerSide;
   } else {
-    for (int y = 0; y < kHeight; y += 2 * kStripRows) {
+    for (int row = 0; row < kTilesPerSide; ++row) {
+      int count = 0;
+      for (int column = 0; column < kTilesPerSide; ++column) {
+        if (changed && !tileFootprints->changed(column, row, *changed)) continue;
+        const int x = column * kTileSize;
+        if (count && tileRuns[count - 1].x + tileRuns[count - 1].width == x) tileRuns[count - 1].width += kTileSize;
+        else tileRuns[count++] = {x, kTileSize};
+        ++sent;
+      }
+      if (!count) continue;
+      tileRunCount = count;
+      const int y = row * kTileSize;
       rotationTop = y + kStripRows;
       xTaskNotifyGive(rotationTask);
-      screenTransform.strip(frame, rotationStrips[0], y, kStripRows);
+      rotateRuns(rotationStrips[0], y);
       ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
-      esp_lcd_panel_draw_bitmap(lcdPanel, 0, y, kWidth, y + kStripRows, rotationStrips[0]);
-      esp_lcd_panel_draw_bitmap(lcdPanel, 0, y + kStripRows, kWidth, y + 2 * kStripRows, rotationStrips[1]);
+      sendRuns(rotationStrips[0], y);
+      sendRuns(rotationStrips[1], y + kStripRows);
     }
   }
+  tilesSent = (tilesSent * 7 + sent) / 8;
   static uint32_t lastPresent = 0;
   const uint32_t now = millis();
   presentMs = (presentMs * 7 + (now - started)) / 8;
@@ -3117,6 +3219,8 @@ void presentFrame() {
 void setScreenRotation(int degrees, bool save) {
   screenRotation = ((degrees % 360) + 360) % 360;
   screenTransform = FrameRotation(kWidth, screenRotation);
+  footprintsReady = false;
+  redrawAll = true;
   if (save && prefs.begin("flightdesk", false)) {
     prefs.putUShort("rotation", screenRotation);
     prefs.end();
@@ -3137,14 +3241,15 @@ void drawRadarFrame() {
   const uint16_t panel = rgb565(4, 10, 6);
   const uint16_t text = rgb565(238, 244, 239);
 
-  if (!radarBaseFrame || radarBaseDirty) {
+  if (radarBaseDirty) {
     buildRadarBaseFrame();
+    redrawAll = true;
   }
-  if (radarBaseFrame) {
-    memcpy(frame, radarBaseFrame, kWidth * kHeight * sizeof(uint16_t));
-  } else {
-    fillCircle(cx, cy, r, black);
-  }
+  const bool all = redrawAll;
+  redrawAll = false;
+  if (all) memcpy(frame, radarBaseFrame, kWidth * kHeight * sizeof(uint16_t));
+  else restoreTiles(frame, radarBaseFrame, previousTiles);
+  drawnTiles.fill(false);
 
   blendRadarSweep(cx, cy, r - 12, sweepDeg, softGreen);
   const float sweepRad = sweepDeg * DEG_TO_RAD;
@@ -3223,7 +3328,11 @@ void drawRadarFrame() {
     drawDiagnostics(green, text, panel);
   }
 
-  presentFrame();
+  // A renvoyer : ce qui vient d'etre dessine, et ce qui l'etait avant et a ete efface.
+  previousTiles.add(drawnTiles);
+  presentFrame(all ? nullptr : &previousTiles);
+  redrawAll = false;
+  previousTiles = drawnTiles;
 }
 
 void applyBacklight() {
@@ -4404,6 +4513,7 @@ void handleStatus() {
   doc["rotation"] = screenRotation;
   doc["frame_ms"] = frameMs;
   doc["present_ms"] = presentMs;
+  doc["tiles_sent"] = tilesSent;
   doc["joke_mode"] = jokeMode.load();
   doc["vaud_numbers"] = vaudNumbers.load();
   doc["auto_sleep"] = autoSleep.load();
@@ -5139,8 +5249,9 @@ void centerOnTrackedPlane(double lat, double lon) {
   const int oldZoom = zoomForRange(radarLat, radarRangeKm, kRadarRadius);
   const int newZoom = zoomForRange(lat, radarRangeKm, kRadarRadius);
   if (mapReady && !mapFetchInProgress && oldZoom == newZoom) {
-    const int dx = lround(lonToPixelX(radarLon, oldZoom) - lonToPixelX(lon, oldZoom));
-    const int dy = lround(latToPixelY(radarLat, oldZoom) - latToPixelY(lat, oldZoom));
+    const double scale = mapScale(lat, oldZoom);
+    const int dx = lround((lonToPixelX(radarLon, oldZoom) - lonToPixelX(lon, oldZoom)) / scale);
+    const int dy = lround((latToPixelY(radarLat, oldZoom) - latToPixelY(lat, oldZoom)) / scale);
     shiftMapFrame(dx, dy);
   } else {
     mapReady = false;
@@ -5204,8 +5315,9 @@ void moveMapByPixels(int dx, int dy) {
   if (dx == 0 && dy == 0) return;
   const int zoom = zoomForRange(radarLat, radarRangeKm, kRadarRadius);
   const double scale = 256.0 * static_cast<double>(1UL << zoom);
-  const double centerX = lonToPixelX(radarLon, zoom) - dx;
-  const double centerY = latToPixelY(radarLat, zoom) - dy;
+  const double ratio = mapScale(radarLat, zoom);
+  const double centerX = lonToPixelX(radarLon, zoom) - dx * ratio;
+  const double centerY = latToPixelY(radarLat, zoom) - dy * ratio;
   radarLat = pixelYToLat(centerY, zoom);
   radarLon = centerX / scale * 360.0 - 180.0;
   radarLat = constrain(radarLat, -80.0, 80.0);
@@ -6468,10 +6580,10 @@ void loop() {
     pollImu();
   }
 
-  if (now - bootMs >= 1700 && now - lastRadarMs >= 16) {
+  if (now - bootMs >= 1700 && now - lastRadarMs >= 33) {
     const uint32_t elapsedMs = lastRadarMs == 0 ? 16 : now - lastRadarMs;
     lastRadarMs = now;
-    sweepDeg += min<uint32_t>(elapsedMs, 80) * 0.115f;
+    sweepDeg += min<uint32_t>(elapsedMs, 250) * 0.06f;  // un tour en 6 s
     if (sweepDeg >= 360.0f) {
       sweepDeg -= 360.0f;
     }

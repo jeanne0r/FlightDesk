@@ -33,19 +33,21 @@ struct FrameRotation {
     y = clamp((sy + 32768) >> 16);
   }
 
-  // Calcule `rows` lignes de l'écran à partir de `top`. Travail par petits carrés : les
+  void strip(const uint16_t* src, uint16_t* out, int top, int rows) const { block(src, out, 0, size, top, rows); }
+
+  // Calcule un rectangle de l'écran, rangé sans trou dans `out`. Travail par petits carrés : les
   // lectures en PSRAM restent groupées, même à 90 degrés.
-  __attribute__((optimize("O3"))) void strip(const uint16_t* src, uint16_t* out, int top,
-                                              int rows) const {
+  __attribute__((optimize("O3"))) void block(const uint16_t* src, uint16_t* out, int from,
+                                              int width, int top, int rows) const {
     constexpr int kTile = 16;
     const int32_t radius2 = size * size;
     const int32_t limit = (size - 1) << 16;
-    for (int left = 0; left < size; left += kTile) {
-      const int right = left + kTile < size ? left + kTile : size;
+    for (int left = from; left < from + width; left += kTile) {
+      const int right = left + kTile < from + width ? left + kTile : from + width;
       for (int row = 0; row < rows; ++row) {
         const int y = top + row;
         const int32_t dy = 2 * y - (size - 1);
-        uint16_t* dst = out + row * size + left;
+        uint16_t* dst = out + row * width + left - from;
         int32_t sx, sy;
         source(left, y, sx, sy);
         for (int x = left; x < right; ++x, ++dst, sx += c, sy -= s) {
