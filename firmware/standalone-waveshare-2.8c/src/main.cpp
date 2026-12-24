@@ -49,10 +49,15 @@
 #include "slider.h"
 #include "french_date.h"
 #include "music.h"
+#include "world_airports.h"
+#include "world_clock.h"
+#include "world_view.h"
 #include "follow.h"
 #include "remote_log.h"
 #include <esp_core_dump.h>
 #include <esp_ota_ops.h>
+
+extern const uint8_t kWorldMap[] asm("_binary_data_world_bin_start");
 
 namespace {
 
@@ -370,6 +375,13 @@ char homePostal[8] = "1188";
 double homeLat = kHomeLat;
 double homeLon = kHomeLon;
 bool postalKeyboardOpen = false;
+// LIEU : code postal, raccourcis, et VOYAGE sur la carte du monde.
+bool placeOpen = false, worldOpen = false, worldDirty = false;
+WorldView worldView;
+bool travelling = false;  // rien n'est enregistre : un redemarrage ramene a la maison
+int travelAirport = -1;   // -1 : point choisi a la main
+double travelLat = 0, travelLon = 0;
+constexpr const char* kBusyAirports[] = {"LHR", "DXB", "JFK", "ATL"};
 char postalInput[5] = "";
 char postalError[32] = "";
 
@@ -2502,6 +2514,69 @@ void drawListen(int x, int y, uint16_t green, uint16_t text) {
   if (audioReady()) drawButton(x, y, 90, 34, speechBusy() ? "STOP" : "ÉCOUTER", green, text);
 }
 
+int airportIndex(const char* code) {
+  for (int i = 0; i < kWorldAirportCount; ++i) if (!strcmp(kWorldAirports[i].code, code)) return i;
+  return -1;
+}
+
+bool worldVisible() { return worldOpen && appView == AppView::Settings && !wifiOpen; }
+
+// Dessinee une seule fois par vue : la carte ne bouge pas.
+void drawWorld(uint16_t accent, uint16_t text) {
+  const uint16_t orange = rgb565(255, 166, 55);
+  for (int y = 0; y < kHeight; ++y) {
+    for (int x = 0; x < kWidth; ++x) {
+      const int dx = x - kRadarCx, dy = y - kRadarCy;
+      uint16_t color = 0;
+      double lat, lon;
+      if (dx * dx + dy * dy <= kRadarRadius * kRadarRadius) {
+        color = rgb565(4, 14, 22);
+        if (worldView.locate(x, y, lat, lon)) {
+          const int land = landShare(kWorldMap, lat, lon, worldView.region);
+          color = blend565(rgb565(10, 32, 52), rgb565(44, 92, 74), land * 255 / 16);
+        }
+      }
+      frame[y * kWidth + x] = color;
+    }
+  }
+  drawCircle(kRadarCx, kRadarCy, kRadarRadius, accent);
+  const auto inside = [](int x, int y, int radius) {
+    return (x - kRadarCx) * (x - kRadarCx) + (y - kRadarCy) * (y - kRadarCy) <= radius * radius;
+  };
+  struct Box { int x, y, w; };
+  Box labels[kWorldAirportCount];
+  int labelCount = 0;
+  for (int i = 0; i < kWorldAirportCount; ++i) {
+    int x, y;
+    worldView.project(kWorldAirports[i].lat, kWorldAirports[i].lon, x, y);
+    if (!inside(x, y, kRadarRadius - 6) || (worldView.region && y > 380)) continue;
+    fillCircle(x, y, worldView.region ? 4 : 2, accent);
+    if (!worldView.region) continue;
+    // Un nom qui en recouvrirait un autre est omis ; le point reste touchable.
+    const Box box = {x + 8, y - 6, textWidth(kWorldAirports[i].name, 1)};
+    bool free = inside(box.x + box.w, box.y, kRadarRadius - 4) && inside(box.x + box.w, box.y + 14, kRadarRadius - 4);
+    for (int k = 0; k < labelCount && free; ++k) {
+      free = box.x > labels[k].x + labels[k].w + 4 || labels[k].x > box.x + box.w + 4 || abs(box.y - labels[k].y) > 13;
+    }
+    if (!free) continue;
+    labels[labelCount++] = box;
+    drawText(box.x, box.y, kWorldAirports[i].name, text, 1);
+  }
+  int x, y;
+  worldView.project(homeLat, homeLon, x, y);
+  if (inside(x, y, kRadarRadius - 6)) fillCircle(x, y, worldView.region ? 5 : 3, orange);
+  if (worldView.region) {
+    drawTextCentered(kRadarCx, 30, "TOUCHE UN AÉROPORT OU UN LIEU", accent, 1);
+    drawButton(106, 390, 130, 34, "MONDE", accent, text);
+    drawButton(244, 390, 130, 34, "RETOUR", accent, text);
+  } else {
+    drawTextCentered(kRadarCx, 62, "VOYAGE", accent, 2);
+    drawTextCentered(kRadarCx, 92, "TOUCHE UNE RÉGION", text, 1);
+    drawButton(88, 362, 148, 38, "SURPRISE", orange, text);
+    drawButton(244, 362, 148, 38, "RETOUR", accent, text);
+  }
+}
+
 void drawSlider(int y, const char* name, int value, uint16_t accent, uint16_t text) {
   const int knob = sliderKnobX(value);
   const int middle = y + kSliderH / 2;
@@ -2617,12 +2692,26 @@ void drawMenuPanel(uint16_t green, uint16_t text, uint16_t panel) {
       drawButton(166, 344, halfW, 35, "RETOUR", green, text);
       return;
     }
+    if (placeOpen) {
+      drawPanelFrame("LIEU");
+      char npa[24];
+      snprintf(npa, sizeof(npa), "MAISON %s", homePostal);
+      drawButton(leftX, 130, halfW, 37, "VOYAGE", rgb565(255, 166, 55), text);
+      drawButton(rightX, 130, halfW, 37, "SURPRISE", rgb565(255, 166, 55), text);
+      drawButton(leftX, 172, halfW, 37, npa, green, text);
+      drawButton(rightX, 172, halfW, 37, "CODE POSTAL", green, text);
+      drawTextCentered(240, 224, "SPÉCIAL TRAFIC", green, 1);
+      for (int i = 0; i < 4; ++i) {
+        const int airport = airportIndex(kBusyAirports[i]);
+        drawButton(i % 2 ? rightX : leftX, 246 + i / 2 * 42, halfW, 37, airport < 0 ? "" : kWorldAirports[airport].name, green, text);
+      }
+      drawButton(166, bottomY, halfW, bottomH, "RETOUR", green, text);
+      return;
+    }
     drawPanelFrame("RÉGLAGES");
     drawButton(leftX, 130, halfW, 37, "INFO", green, text);
     drawButton(rightX, 130, halfW, 37, "AVANCÉ", green, text);
-    char npa[16];
-    snprintf(npa, sizeof(npa), "NPA %s", currentPostal);
-    drawButton(leftX, 172, halfW, 37, npa, green, text);
+    drawButton(leftX, 172, halfW, 37, "LIEU", green, text);
     drawButton(rightX, 172, halfW, 37, "WI-FI ET IA", green, text);
     constexpr int ranges[] = {20, 50, 100, 250};
     for (int i = 0; i < 4; ++i) {
@@ -2960,7 +3049,7 @@ void buildRadarBaseFrame() {
     }
   }
 
-  if (!mapReady) {
+  if (!mapReady && !travelling) {  // la carte de secours montre la Suisse
     blendEmbeddedMap(170);
   }
   if (mapReady && mapFrame) {
@@ -3080,6 +3169,25 @@ void drawFollowBanner(uint16_t text, uint16_t border) {
   }
   if (!trend) drawLine(x + gap / 2 - 5, kFollowY + 33, x + gap / 2 + 5, kFollowY + 33, color);
   drawText(x + gap, kFollowY + 27, speed, text, 1);
+}
+
+// En voyage : ou l'on est, et l'heure la-bas.
+void drawTravelBanner(uint16_t text, uint16_t border) {
+  char line[40];
+  fillRoundRect(kFollowX, kFollowY, kFollowW, kFollowH, 13, rgb565(15, 35, 43));
+  drawRoundRect(kFollowX, kFollowY, kFollowW, kFollowH, 13, border);
+  if (travelAirport >= 0) {
+    const WorldAirport& airport = kWorldAirports[travelAirport];
+    drawTextCentered(kRadarCx, kFollowY + 8, airport.name, text, 1);
+    const int minutes = airportMinutes(time(nullptr), airport.utcMinutes, airport.summerRule);
+    if (minutes >= 0) snprintf(line, sizeof(line), "%s   %d H %02d", airport.code, minutes / 60, minutes % 60);
+    else strlcpy(line, airport.code, sizeof(line));
+  } else {
+    drawTextCentered(kRadarCx, kFollowY + 8, "EN VOYAGE", text, 1);
+    snprintf(line, sizeof(line), "%.1f° %c   %.1f° %c", fabs(radarLat), radarLat < 0 ? 'S' : 'N', fabs(radarLon),
+             radarLon < 0 ? 'O' : 'E');
+  }
+  drawTextCentered(kRadarCx, kFollowY + 27, line, border, 1);
 }
 
 void drawAircraftSymbol(int index, uint16_t color, uint16_t accent) {
@@ -3247,6 +3355,14 @@ void drawRadarFrame() {
   const uint16_t panel = rgb565(4, 10, 6);
   const uint16_t text = rgb565(238, 244, 239);
 
+  if (worldVisible()) {
+    if (worldDirty) {
+      worldDirty = false;
+      drawWorld(green, text);
+      presentFrame();
+    }
+    return;
+  }
   if (radarBaseDirty) {
     buildRadarBaseFrame();
     redrawAll = true;
@@ -3275,6 +3391,9 @@ void drawRadarFrame() {
 
   if (followingPlane && selectedPlane < 0 && !anecdoteOpen && !photoOpen && appView == AppView::Radar) {
     drawFollowBanner(text, softGreen);
+  } else if (travelling && !followingPlane && radarIsFree() && !alertVisible() &&
+             !(voiceNotice[0] && int32_t(noticeUntil - millis()) > 0)) {
+    drawTravelBanner(text, softGreen);
   }
   char innerRange[8];
   char outerRange[8];
@@ -4560,6 +4679,7 @@ void handleStatus() {
   }
   doc["range_km"] = radarRangeKm;
   doc["npa"] = currentPostal;
+  doc["travel"] = !travelling ? "" : travelAirport >= 0 ? kWorldAirports[travelAirport].code : "libre";
   doc["home_npa"] = homePostal;
   doc["postal_keyboard_open"] = postalKeyboardOpen;
   doc["center_lat"] = radarLat;
@@ -5161,8 +5281,65 @@ void setRadarRange(int rangeKm) {
   Log.printf("[RADAR] Rayon %d km\n", radarRangeKm);
 }
 
+void travelTo(double lat, double lon, int airport) {
+  stopFollowing(true);
+  travelling = true;
+  travelAirport = airport;
+  travelLat = radarLat = constrain(lat, -80.0, 80.0);
+  travelLon = radarLon = lon;
+  strlcpy(currentPostal, "VOYAGE", sizeof(currentPostal));
+  invalidateLiveData();
+  placeOpen = worldOpen = false;
+  appView = AppView::Radar;
+  Log.printf("[LOC] Voyage %s %.3f,%.3f\n", airport >= 0 ? kWorldAirports[airport].code : "libre", radarLat, radarLon);
+}
+
+void travelToAirport(int airport) {
+  if (airport >= 0 && airport < kWorldAirportCount) travelTo(kWorldAirports[airport].lat, kWorldAirports[airport].lon, airport);
+}
+
+void travelSurprise() {
+  int airport = esp_random() % kWorldAirportCount;
+  if (airport == travelAirport) airport = (airport + 1) % kWorldAirportCount;
+  travelToAirport(airport);
+}
+
+void showWorld(const WorldView& view) {
+  worldView = view;
+  worldOpen = worldDirty = true;
+}
+
+void handleWorldTap(uint16_t x, uint16_t y) {
+  if (inRect(x, y, 88, 356, 148, 72)) {
+    if (worldView.region) showWorld(WorldView());
+    else travelSurprise();
+    return;
+  }
+  if (inRect(x, y, 244, 356, 148, 72)) {
+    worldOpen = false;
+    return;
+  }
+  double lat, lon;
+  if (!worldView.locate(x, y, lat, lon)) return;
+  if (!worldView.region) {
+    showWorld(WorldView::around(lat, lon));
+    return;
+  }
+  int best = -1, bestD2 = 26 * 26;
+  for (int i = 0; i < kWorldAirportCount; ++i) {
+    int ax, ay;
+    worldView.project(kWorldAirports[i].lat, kWorldAirports[i].lon, ax, ay);
+    const int d2 = (ax - x) * (ax - x) + (ay - y) * (ay - y);
+    if (d2 < bestD2) { bestD2 = d2; best = i; }
+  }
+  if (best >= 0) travelToAirport(best);
+  else travelTo(lat, lon, -1);
+}
+
 void recenterMap() {
   stopFollowing(true);
+  travelling = false;
+  travelAirport = -1;
   copyClean(currentPostal, sizeof(currentPostal), homePostal, "1188");
   radarLat = homeLat;
   radarLon = homeLon;
@@ -5225,6 +5402,8 @@ bool resolvePostalCode(const char* code, double& lat, double& lon) {
 
 void applyPostalCode(const char* code, double lat, double lon) {
   stopFollowing(true);
+  travelling = false;
+  travelAirport = -1;
   copyClean(homePostal, sizeof(homePostal), code, "1188");
   homeLat = lat;
   homeLon = lon;
@@ -5300,8 +5479,9 @@ void serviceFollowLost() {
       photoOpen) return;
   const uint32_t now = millis();
   if (now - trackedPlane.sampleMs < kFollowHomeMs || now - followWakeMs < kFollowHomeMs) return;
-  Log.printf("[SUIVI] %s perdu, retour maison\n", trackedCallsign);
-  recenterMap();
+  Log.printf("[SUIVI] %s perdu, retour\n", trackedCallsign);
+  if (travelling) travelTo(travelLat, travelLon, travelAirport);
+  else recenterMap();
 }
 
 void toggleAircraftFollow(const LivePlane& plane) {
@@ -5335,7 +5515,8 @@ void moveMapByPixels(int dx, int dy) {
   radarLat = constrain(radarLat, -80.0, 80.0);
   if (radarLon > 180.0) radarLon -= 360.0;
   if (radarLon < -180.0) radarLon += 360.0;
-  copyClean(currentPostal, sizeof(currentPostal), "MANUEL", "MANUEL");
+  if (!travelling) copyClean(currentPostal, sizeof(currentPostal), "MANUEL", "MANUEL");
+  else if (travelAirport >= 0 && distanceKm(travelLat, travelLon, radarLat, radarLon) > 150) travelAirport = -1;
   if (mapReady) {
     shiftMapFrame(dx, dy);
   } else {
@@ -5451,7 +5632,9 @@ void handleAssistantKeyboard(uint16_t x, uint16_t y) {
 }
 
 void updateAssistantContext() {
-  assistantRadarContext = "Radar centré sur " + String(radarLat, 3) + ", " + String(radarLon, 3) +
+  assistantRadarContext = travelling && travelAirport >= 0
+      ? String("Le radar montre en ce moment ") + kWorldAirports[travelAirport].name + ". " : String("");
+  assistantRadarContext += "Radar centré sur " + String(radarLat, 3) + ", " + String(radarLon, 3) +
                           ". Rayon " + String(radarRangeKm) + " km. " +
                           String(visibleAircraftCount()) + " appareils visibles.";
   if (!trafficLive || trafficFetchFailed || millis() - snapshotMs > 20000)
@@ -5570,7 +5753,7 @@ Slider activeSlider = Slider::None;
 
 Slider sliderAt(uint16_t x, uint16_t y) {
   const bool settings = appView == AppView::Settings && !infoOpen && !wifiOpen && !preferencesOpen &&
-                        !postalKeyboardOpen && !ownerKeyboard;
+                        !postalKeyboardOpen && !ownerKeyboard && !placeOpen;
   if (settings && inRect(x, y, kSliderX, 256, kSliderW, kSliderH)) return Slider::Brightness;
   if ((settings || appView == AppView::Music) && inRect(x, y, kSliderX, 298, kSliderW, kSliderH)) return Slider::Volume;
   return Slider::None;
@@ -5662,6 +5845,10 @@ void handleTap(uint16_t x, uint16_t y) {
       return;
     }
     if (appView == AppView::Settings) {
+      if (worldVisible()) {
+        handleWorldTap(x, y);
+        return;
+      }
       if (ownerKeyboard) {
         handleAssistantKeyboard(x, y);
         return;
@@ -5712,12 +5899,27 @@ void handleTap(uint16_t x, uint16_t y) {
         handlePostalKeyboardTap(x, y);
         return;
       }
-      if (inRect(x, y, 88, 172, 148, 37)) {
-        postalInput[0] = '\0';
-        postalError[0] = '\0';
-        postalKeyboardOpen = true;
+      if (placeOpen) {
+        if (inRect(x, y, 88, 130, 148, 37)) showWorld(WorldView());
+        else if (inRect(x, y, 244, 130, 148, 37)) travelSurprise();
+        else if (inRect(x, y, 88, 172, 148, 37)) {
+          placeOpen = false;
+          appView = AppView::Radar;
+          recenterMap();
+        } else if (inRect(x, y, 244, 172, 148, 37)) {
+          postalInput[0] = '\0';
+          postalError[0] = '\0';
+          postalKeyboardOpen = true;
+        } else if (inRect(x, y, 166, 336, 148, 46)) {
+          placeOpen = false;
+        } else {
+          for (int i = 0; i < 4; ++i) {
+            if (inRect(x, y, i % 2 ? 244 : 88, 246 + i / 2 * 42, 148, 37)) travelToAirport(airportIndex(kBusyAirports[i]));
+          }
+        }
         return;
       }
+      if (inRect(x, y, 88, 172, 148, 37)) { placeOpen = true; return; }
       if (inRect(x, y, 88, 214, 312, 37)) {
         constexpr int ranges[] = {20, 50, 100, 250};
         const int index = (x - 88) / 78;
@@ -5956,7 +6158,8 @@ void pollTouch() {
     if (activeSlider != Slider::None) {
       releaseSlider();
     } else if (mapDragging) {
-      saveLocationSettings();
+      if (!travelling) saveLocationSettings();
+      else if (travelAirport < 0) { travelLat = radarLat; travelLon = radarLon; }
       mapReloadAfterMs = millis() + 250;
       lastMapFetchMs = 0;
       lastTrafficFetchMs = 0;

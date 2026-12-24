@@ -129,6 +129,17 @@ GPIO44 (depuis le micro, J9 RXD).
 - `/status` contient `git` (commit compilé) pour vérifier quel firmware tourne.
 - `-DFLIGHTDESK_AUDIO=0` désactive l'audio et garde le port série.
 
+## Voyage
+
+**RÉGL → LIEU** : raccourcis vers quatre aéroports très fréquentés, **SURPRISE** (un aéroport au
+hasard), retour à la maison et code postal. **VOYAGE** ouvre la carte du monde : toucher une région
+l'agrandit, puis toucher un aéroport ou n'importe quel lieu y déplace le radar. Le nom et l'heure
+locale s'affichent en haut. **HOME** ramène à la maison, un redémarrage aussi.
+
+La carte et la liste des aéroports viennent de `tools/generate_world.py` (Natural Earth et
+OurAirports, domaine public). L'heure n'est pas affichée quand la règle d'été est particulière.
+La couverture dépend des récepteurs bénévoles : bonne en Europe et en Amérique du Nord, partielle ailleurs.
+
 ## Suivi d'un avion
 
 Toucher un avion puis **SUIVRE**. L'avion glisse sur la carte ; elle se recentre seulement quand il
