@@ -2514,6 +2514,11 @@ void drawListen(int x, int y, uint16_t green, uint16_t text) {
   if (audioReady()) drawButton(x, y, 90, 34, speechBusy() ? "STOP" : "ÉCOUTER", green, text);
 }
 
+// Distance affichee : depuis la maison, ou depuis le lieu visite.
+double kmFromPlace(double lat, double lon) {
+  return travelling ? distanceKm(travelLat, travelLon, lat, lon) : distanceKm(homeLat, homeLon, lat, lon);
+}
+
 int airportIndex(const char* code) {
   for (int i = 0; i < kWorldAirportCount; ++i) if (!strcmp(kWorldAirports[i].code, code)) return i;
   return -1;
@@ -2912,7 +2917,7 @@ void drawAlert(uint16_t text) {
   fillRoundRect(100, 98, 280, 58, 16, rgb565(4, 17, 22));
   drawRoundRect(100, 98, 280, 58, 16, color);
   drawRoundRect(101, 99, 278, 56, 15, color);
-  snprintf(line, sizeof(line), "%s À %d KM", reason, int(lround(distanceKm(homeLat, homeLon, p.lat, p.lon))));
+  snprintf(line, sizeof(line), "%s À %d KM", reason, int(lround(kmFromPlace(p.lat, p.lon))));
   drawTextCentered(240, 109, line, color, 1);
   snprintf(line, sizeof(line), "%s   %.18s", p.callsign, p.type);
   drawTextCentered(240, 131, line, text, 1);
@@ -3165,7 +3170,7 @@ void drawFollowBanner(uint16_t text, uint16_t border) {
   if (signal == FollowSignal::Good) {
     const GeoPoint at = estimatedPosition(trackedPlane, now);
     snprintf(line, sizeof(line), "%s À %d KM", trackedCallsign,
-             static_cast<int>(lround(distanceKm(homeLat, homeLon, at.lat, at.lon))));
+             static_cast<int>(lround(kmFromPlace(at.lat, at.lon))));
   } else {
     snprintf(line, sizeof(line), "%s %s", signal == FollowSignal::Weak ? "SIGNAL FAIBLE" : "SIGNAL PERDU",
              trackedCallsign);
