@@ -2694,25 +2694,20 @@ void drawMenuPanel(uint16_t green, uint16_t text, uint16_t panel) {
     drawPanelFrame("MUSIQUE");
     const MusicInfo info = musicInfo();
     const uint16_t orange = rgb565(255, 166, 55);
-    const bool radio = info.source == MusicSource::Radio;
-    drawButton(leftX, 130, halfW, 37, "BRASSARANKA", info.active && !radio ? orange : green, text);
-    drawButton(rightX, 130, halfW, 37, "RADIO", info.active && radio ? orange : green, text);
-    if (info.detail[0]) {
-      drawTextCentered(240, 178, info.detail, green, 1);
-      drawWrappedText(88, 199, 304, 2, info.title[0] ? info.title : "...", text, 0);
-    } else {
-      drawTextCentered(240, 199, "Choisis ta musique", text, 1);
+    for (int i = 0; i < kMusicStations; ++i) {
+      const bool on = info.active && info.station == i;
+      drawButton(i % 2 ? rightX : leftX, 130 + i / 2 * 42, halfW, 37, musicStationLabel(i), on ? orange : green, text);
     }
-    drawTextCentered(240, 238, audioReady() ? info.status : "AUDIO INDISPONIBLE", info.active ? orange : text, 1);
-    drawButton(88, 256, 96, 37, "PRÉCÉD.", green, text);
-    drawButton(192, 256, 96, 37, info.active ? "STOP" : "LECTURE", info.active ? orange : green, text);
-    drawButton(296, 256, 96, 37, "SUIVANT", green, text);
+    drawTextCentered(240, 220, audioReady() ? (info.status[0] ? info.status : "CHOISIS UNE RADIO") : "AUDIO INDISPONIBLE",
+                     info.active ? orange : text, 1);
+    if (info.active) drawWrappedText(88, 244, 304, 2, info.title, text, 0);
     drawButton(88, 298, 62, 37, "-", green, text);
     drawButton(330, 298, 62, 37, "+", green, text);
     char level[32];
     snprintf(level, sizeof(level), "VOLUME%s %u %%", nightActive ? " NUIT" : "", volume.current(nightActive));
     drawTextCentered(240, 311, level, text, 1);
-    drawButton(166, bottomY, halfW, bottomH, "RETOUR", green, text);
+    drawButton(leftX, bottomY, halfW, bottomH, "STOP", info.active ? orange : green, text);
+    drawButton(rightX, bottomY, halfW, bottomH, "RETOUR", green, text);
     return;
   }
 
@@ -4783,13 +4778,10 @@ void handleWords() {
   statusServer.send(200, "text/html; charset=utf-8", html);
 }
 
-// Commande a distance, pour les essais : /music?do=radio|brassaranka|next|prev|stop
+// Commande a distance, pour les essais : /music?do=play&n=0..3 ou /music?do=stop
 void handleMusic() {
   const String action = statusServer.arg("do");
-  if (action == "radio") musicPlay(MusicSource::Radio);
-  else if (action == "brassaranka") musicPlay(MusicSource::Brassaranka);
-  else if (action == "next") musicSkip(1);
-  else if (action == "prev") musicSkip(-1);
+  if (action == "play") musicPlay(statusServer.arg("n").toInt());
   else if (action == "stop") musicStop();
   JsonDocument doc;
   musicFillStatus(doc.to<JsonObject>());
@@ -5483,15 +5475,13 @@ void handleTap(uint16_t x, uint16_t y) {
       return;
     }
     if (appView == AppView::Music) {
-      const MusicInfo info = musicInfo();
-      if (inRect(x, y, 88, 130, 148, 37)) musicPlay(MusicSource::Brassaranka);
-      else if (inRect(x, y, 244, 130, 148, 37)) musicPlay(MusicSource::Radio);
-      else if (inRect(x, y, 88, 256, 100, 37)) musicSkip(-1);
-      else if (inRect(x, y, 188, 256, 104, 37)) { if (info.active) musicStop(); else musicPlay(info.source); }
-      else if (inRect(x, y, 292, 256, 100, 37)) musicSkip(1);
-      else if (inRect(x, y, 88, 298, 62, 37)) changeVolume(-5);
+      for (int i = 0; i < kMusicStations; ++i) {
+        if (inRect(x, y, i % 2 ? 244 : 88, 130 + i / 2 * 42, 148, 37)) { musicPlay(i); return; }
+      }
+      if (inRect(x, y, 88, 298, 62, 37)) changeVolume(-5);
       else if (inRect(x, y, 330, 298, 62, 37)) changeVolume(5);
-      else if (inRect(x, y, 166, 336, 148, 46)) appView = AppView::Radar;  // la musique continue
+      else if (inRect(x, y, 88, 336, 152, 46)) musicStop();
+      else if (inRect(x, y, 240, 336, 152, 46)) appView = AppView::Radar;  // la musique continue
       return;
     }
     if (appView == AppView::Assistant) {
