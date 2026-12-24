@@ -41,6 +41,7 @@
 #include <qrcode.h>
 #include "ui_font.h"
 #include "aircraft_icon.h"
+#include "alert_rules.h"
 
 namespace {
 
@@ -413,6 +414,8 @@ struct LivePlane {
   uint32_t sampleMs;
   bool motionKnown;
   AircraftIcon icon;
+  bool military;
+  char squawk[5];
   double lat;
   double lon;
   char hex[8];
@@ -435,6 +438,14 @@ constexpr int kMaxLivePlanes = 512;
 LivePlane* livePlanes = nullptr;
 LivePlane* fetchedPlanes = nullptr;
 int livePlaneCount = 0;
+// 0 sans alerte, 1 a l'ecran, 2 a l'ecran avec le carillon
+std::atomic<uint8_t> alertMode{2};
+constexpr uint32_t kAlertShownMs = 15000;
+AlertMemory alertMemory;
+AlertKind alertKind = AlertKind::None;
+char alertHex[8] = "";
+char alertCandidate[8] = "";  // urgence vue une fois, a confirmer au releve suivant
+uint32_t alertStartedMs = 0;
 LivePlane enrichRequest = {};
 LivePlane enrichResult = {};
 
@@ -1567,7 +1578,7 @@ TrafficResult fetchTraffic(const TrafficQuery& query) {
   }
   JsonDocument filter;
   const char* fields[] = {"lat", "lon", "track", "true_heading", "hex", "flight", "r",
-                          "t", "desc", "category", "route", "seen_pos", "ownOp", "alt_baro", "alt_geom", "gs"};
+                          "t", "desc", "category", "route", "seen_pos", "ownOp", "alt_baro", "alt_geom", "gs", "squawk", "dbFlags"};
   for (const char* field : fields) {
     filter["ac"][0][field] = true;
     filter["aircraft"][0][field] = true;
@@ -1619,6 +1630,8 @@ TrafficResult fetchTraffic(const TrafficQuery& query) {
     copyClean(p.hex, sizeof(p.hex), ac["hex"] | "", "");
     copyClean(p.callsign, sizeof(p.callsign), ac["flight"] | ac["r"] | ac["hex"] | "", "VOL");
     copyClean(p.type, sizeof(p.type), ac["t"] | ac["desc"] | "", "TYPE INCONNU");
+    copyClean(p.squawk, sizeof(p.squawk), ac["squawk"] | "", "");
+    p.military = (ac["dbFlags"] | 0) & 1;
     p.icon = classifyAircraft(ac["t"] | "", ac["category"] | "", ac["desc"] | "");
     copyClean(p.registration, sizeof(p.registration), ac["r"] | "", "");
     copyClean(p.airline, sizeof(p.airline), ac["ownOp"] | "", "");
@@ -1685,6 +1698,67 @@ void expireTraffic(uint32_t now) {
     trafficLive = false;
     trackedVisible = false;
   }
+}
+
+bool radarIsFree() {
+  return appView == AppView::Radar && selectedPlane < 0 && !anecdoteOpen && !photoOpen && !sleeping &&
+         !mapDragging && !capturing && !speechBusy();
+}
+
+bool alertVisible() {
+  return alertKind != AlertKind::None && millis() - alertStartedMs < kAlertShownMs && radarIsFree();
+}
+
+// Le carillon se tait de 22 h a 7 h, et tant que l'heure n'est pas connue.
+bool alertSoundAllowed() {
+  const time_t now = time(nullptr);
+  if (alertMode != 2 || now < 1700000000) return false;
+  setenv("TZ", "CET-1CEST,M3.5.0,M10.5.0/3", 1);
+  tzset();
+  struct tm clock = {};
+  localtime_r(&now, &clock);
+  return clock.tm_hour >= 7 && clock.tm_hour < 22;
+}
+
+// Apres chaque releve : garde l'appareil le plus important, puis le plus proche.
+void checkAlerts() {
+  if (alertMode == 0 || !radarIsFree() || alertVisible()) return;
+  const uint32_t now = millis();
+  int best = -1;
+  AlertKind bestKind = AlertKind::None;
+  double bestKm = 0;
+  for (int i = 0; i < livePlaneCount; ++i) {
+    const LivePlane& p = livePlanes[i];
+    if (!p.hex[0]) continue;
+    const double km = distanceKm(homeLat, homeLon, p.lat, p.lon);
+    const AlertKind kind = classifyAlert(p.squawk, p.military, p.icon == AircraftIcon::Helicopter, p.type, km);
+    if (kind == AlertKind::None || !alertMemory.shouldAlert(p.hex, kind, now)) continue;
+    if (kind > bestKind || (kind == bestKind && km < bestKm)) {
+      best = i;
+      bestKind = kind;
+      bestKm = km;
+    }
+  }
+  if (best < 0) {
+    alertCandidate[0] = '\0';
+    return;
+  }
+  const LivePlane& p = livePlanes[best];
+  if (bestKind == AlertKind::Emergency && strcmp(alertCandidate, p.hex)) {
+    strlcpy(alertCandidate, p.hex, sizeof(alertCandidate));
+    return;
+  }
+  alertCandidate[0] = '\0';
+  alertKind = bestKind;
+  strlcpy(alertHex, p.hex, sizeof(alertHex));
+  alertStartedMs = now;
+  alertMemory.remember(p.hex, bestKind, now);
+  if (alertSoundAllowed() && audioReady() && !audioBusy()) audioRequestChime();
+}
+
+int alertPlane() {
+  for (int i = 0; i < livePlaneCount; ++i) if (!strcmp(livePlanes[i].hex, alertHex)) return i;
+  return -1;
 }
 
 void applyTrafficResult() {
@@ -1770,6 +1844,7 @@ void applyTrafficResult() {
     }
   }
   ++trafficUpdates;
+  checkAlerts();
   trafficResultReady.store(false);
   Serial.printf("[TRAFFIC] %d/%d avion(s) live via %s, %d bytes\n", livePlaneCount,
                 lastTrafficReceived, provider, lastTrafficPayloadBytes);
@@ -2309,8 +2384,8 @@ String spokenTemperature(float degrees) {
          (abs(value) > 1 ? " degrés" : " degré");
 }
 
-// Une fois sur trois environ, on s'adresse au proprietaire par son nom.
-bool greetOwner() { return ownerName[0] && esp_random() % 3 == 0; }
+// Deux fois sur trois environ, on s'adresse au proprietaire par son nom.
+bool greetOwner() { return ownerName[0] && esp_random() % 3 != 0; }
 
 // Consigne pour Gemini ; vide sans nom ou quand ce n'est pas le tour.
 String ownerRule() {
@@ -2460,7 +2535,8 @@ void drawMenuPanel(uint16_t green, uint16_t text, uint16_t panel) {
                             openAssistant.load() ? "IA LIBRE" : "IA AVIATION", autoNav.load() ? "BARRE AUTO" : "BARRE FIXE",
                             vaudNumbers.load() ? "VAUDOIS" : "FRANÇAIS", rotation,
                             autoSleep.load() ? "VEILLE 5 MIN" : "SANS VEILLE", "PROPRIÉTAIRE"};
-    for (int i = 0; i < 8; ++i) drawButton(i % 2 ? rightX : leftX, 134 + i / 2 * 49, halfW, 42, labels[i], green, text);
+    for (int i = 0; i < 8; ++i) drawButton(i % 2 ? rightX : leftX, 130 + i / 2 * 41, halfW, 36, labels[i], green, text);
+    drawButton(leftX, 294, 304, 36, alertMode == 2 ? "ALERTES AVEC SON" : alertMode == 1 ? "ALERTES SANS SON" : "SANS ALERTE", green, text);
     drawButton(166, bottomY, halfW, bottomH, "RETOUR", green, text);
     return;
   }
@@ -2689,6 +2765,31 @@ void drawAircraftAnecdote(uint16_t green, uint16_t text) {
   drawButton(88, 350, 100, 34, "ENCORE", green, text);
   drawListen(195, 350, green, text);
   drawButton(292, 350, 100, 34, "RETOUR", green, text);
+}
+
+void drawAlert(uint16_t text) {
+  const int index = alertVisible() ? alertPlane() : -1;
+  if (index < 0) return;
+  const LivePlane& p = livePlanes[index];
+  const uint16_t color = alertKind == AlertKind::Emergency ? rgb565(255, 92, 80) :
+                         alertKind == AlertKind::Helicopter ? rgb565(255, 190, 90) : rgb565(102, 200, 255);
+  const char* reason = alertKind == AlertKind::Helicopter ? "HÉLICOPTÈRE" :
+                       alertKind == AlertKind::Rare ? (p.military ? "MILITAIRE" : "AVION RARE") :
+                       !strcmp(p.squawk, "7600") ? "PANNE RADIO 7600" :
+                       !strcmp(p.squawk, "7500") ? "ALERTE 7500" : "URGENCE 7700";
+  char line[64];
+  fillRoundRect(100, 98, 280, 58, 16, rgb565(4, 17, 22));
+  drawRoundRect(100, 98, 280, 58, 16, color);
+  drawRoundRect(101, 99, 278, 56, 15, color);
+  snprintf(line, sizeof(line), "%s À %d KM", reason, int(lround(distanceKm(homeLat, homeLon, p.lat, p.lon))));
+  drawTextCentered(240, 109, line, color, 1);
+  snprintf(line, sizeof(line), "%s   %.18s", p.callsign, p.type);
+  drawTextCentered(240, 131, line, text, 1);
+  if (planeVisible(index)) {
+    const int ring = 20 + millis() / 60 % 10;
+    drawCircle(planeX(index), planeY(index), ring, color);
+    drawCircle(planeX(index), planeY(index), ring + 1, color);
+  }
 }
 
 void drawScreenNav(uint16_t green, uint16_t text, uint16_t panel) {
@@ -3063,6 +3164,7 @@ void drawRadarFrame() {
   } else {
     const uint32_t now = millis();
     if (navVisible(now)) drawScreenNav(green, text, rgb565(1, 12, 12));
+    drawAlert(text);
     if (!trafficLive || trafficFetchFailed || now - snapshotMs >= 20000) {
       char age[36];
       if (trafficLive) snprintf(age, sizeof(age), "TRAFIC %lu S", (unsigned long)((now - snapshotMs) / 1000));
@@ -4146,6 +4248,7 @@ void loadLocationSettings() {
   openAssistant.store(prefs.getBool("open_assistant", true));
   vaudNumbers.store(prefs.getBool("vaud_numbers", true));
   autoSleep.store(prefs.getBool("auto_sleep", true));
+  alertMode.store(min<int>(prefs.getUChar("alert_mode", 2), 2));
   copyClean(ownerName, sizeof(ownerName), prefs.getString("owner", "").c_str(), "");
   prefs.end();
   copyClean(homePostal, sizeof(homePostal), savedHomePostal.c_str(), "1188");
@@ -4280,6 +4383,9 @@ void handleStatus() {
   doc["vaud_numbers"] = vaudNumbers.load();
   doc["auto_sleep"] = autoSleep.load();
   doc["sleeping"] = sleeping;
+  doc["alert_mode"] = alertMode.load();
+  doc["alert_last"] = alertHex;
+  doc["alert_kind"] = static_cast<int>(alertKind);
   doc["idle_s"] = (millis() - lastActivityMs) / 1000;
   doc["cpu_mhz"] = getCpuFrequencyMhz();
   doc["assistant_status"] = assistantStatus;
@@ -5164,6 +5270,13 @@ void changeVolume(int delta) {
   }
 }
 
+void openPlane(int plane) {
+  selectedPlane = plane;
+  copyClean(selectedHex, sizeof(selectedHex), trafficLive ? livePlanes[plane].hex : "", "");
+  if (strcmp(selectedPhotoHex, selectedHex) != 0) clearSelectedPhoto();
+  requestPlaneEnrich(selectedPlane);
+}
+
 void handleTap(uint16_t x, uint16_t y) {
   lastTouchX = x;
   lastTouchY = y;
@@ -5228,8 +5341,16 @@ void handleTap(uint16_t x, uint16_t y) {
       }
       if (preferencesOpen) {
         if (inRect(x, y, 166, 336, 148, 46)) { preferencesOpen = false; return; }
+        if (inRect(x, y, 88, 294, 304, 36)) {
+          alertMode = (alertMode + 2) % 3;  // son, sans son, aucune
+          if (prefs.begin("flightdesk", false)) {
+            prefs.putUChar("alert_mode", alertMode);
+            prefs.end();
+          }
+          return;
+        }
         for (int i = 0; i < 8; ++i) {
-          if (!inRect(x, y, i % 2 ? 244 : 88, 134 + i / 2 * 49, 148, 42)) continue;
+          if (!inRect(x, y, i % 2 ? 244 : 88, 130 + i / 2 * 41, 148, 36)) continue;
           switch (i) {
             case 0: togglePreference(maleVoice, "male_voice"); break;
             case 1: 
@@ -5286,6 +5407,13 @@ void handleTap(uint16_t x, uint16_t y) {
       appView = AppView::Radar;
       selectedPlane = -1;
     }
+    return;
+  }
+
+  if (alertVisible() && inRect(x, y, 100, 98, 280, 58)) {
+    const int plane = alertPlane();
+    alertKind = AlertKind::None;
+    if (plane >= 0) openPlane(plane);
     return;
   }
 
@@ -5369,10 +5497,7 @@ void handleTap(uint16_t x, uint16_t y) {
 
   const int plane = nearestPlaneAt(x, y);
   if (plane >= 0) {
-    selectedPlane = plane;
-    copyClean(selectedHex, sizeof(selectedHex), trafficLive ? livePlanes[plane].hex : "", "");
-    if (strcmp(selectedPhotoHex, selectedHex) != 0) clearSelectedPhoto();
-    requestPlaneEnrich(selectedPlane);
+    openPlane(plane);
   }
 }
 
@@ -5392,7 +5517,7 @@ void pollTouch() {
     wakingNav = true;
   }
   if (down && !touchWasDown && !wakingNav && appView == AppView::Radar &&
-      !photoOpen && !anecdoteOpen && selectedPlane < 0 && !navVisible(now)) wakingNav = true;
+      !photoOpen && !anecdoteOpen && selectedPlane < 0 && !navVisible(now) && !alertVisible()) wakingNav = true;
   if (down || touchWasDown || wakingNav) navActivity = now;
   if (wakingNav) {
     wakingNav = down;

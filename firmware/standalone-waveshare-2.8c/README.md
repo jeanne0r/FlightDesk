@@ -57,8 +57,14 @@ les téléchargements et ralentit le Wi-Fi et le processeur. Le premier toucher 
 sans rien sélectionner. La carte reste sous tension : ce n’est pas un arrêt complet.
 Commande de test : `/display/sleep?on=1` ou `on=0`.
 
+**ALERTES** signale par un bandeau de 15 secondes un code d’urgence 7500, 7600 ou 7700
+sur tout le radar, un hélicoptère à moins de 10 km de la maison, un appareil militaire
+ou rare à moins de 50 km. Toucher le bandeau ouvre la fiche. Un appareil n’alerte
+qu’une fois par heure. Le carillon se tait de 22 h à 7 h. L’alerte attend que le radar
+soit affiché et libre, se limite au rayon choisi et ne fonctionne pas en veille.
+
 **PROPRIÉTAIRE** ouvre le clavier. Le nom s’affiche au démarrage et dans **RÉGL → INFO**.
-Il est envoyé à Gemini, qui l’emploie environ une fois sur trois dans les gags, les
+Il est envoyé à Gemini, qui l’emploie environ deux fois sur trois dans les gags, les
 réponses et les détails. Sans nom enregistré, rien n’est envoyé.
 
 La carte utilise les données [OpenStreetMap](https://www.openstreetmap.org/copyright),
