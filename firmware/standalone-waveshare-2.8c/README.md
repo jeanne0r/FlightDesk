@@ -21,9 +21,10 @@ d'avion.
 - La fiche affiche le départ et l'arrivée lorsque connus. Touche la photo
   pour l'agrandir. La carte et les images sont chargées par Wi-Fi.
 - **RÉGL** permet de saisir un NPA, modifier le rayon et régler la luminosité.
-  **AVANCÉ** permet de choisir **GAGS DOUX** (par défaut), **GAGS MODÉRÉS**, **GAGS TRASH** ou **GAGS COCHONS**.
 - **DÉTAILS** et **GAG** affichent du texte que l'on peut faire défiler. Les gags
   viennent de Gemini avec une réserve locale en cas de panne. Leur historique évite les répétitions et survit au redémarrage.
+  Le niveau se choisit en haut de **GAG** : **DOUX** (par défaut), **MODÉRÉ**, **TRASH** ou **COCHON**.
+  En changer lance aussitôt un nouveau gag.
 - **IA** ouvre le micro directement. Gemini garde les huit derniers
   échanges en mémoire pendant la session. Il utilise les nombres vaudois ou français,
   selon **RÉGL → AVANCÉ**.

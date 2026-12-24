@@ -325,6 +325,7 @@ uint32_t frameMs = 0, presentMs = 0;  // durees moyennes d'une image et de son e
 std::atomic<uint8_t> jokeMode{0};  // 0 doux, 1 modere, 2 trash, 3 cochon
 bool preferencesOpen = false;
 bool photoOpen = false;
+int jokeAskedMode = 0;  // niveau du gag demande en dernier
 int jokeScroll = 0;
 int anecdoteScroll = 0;
 int dragTextScroll = 0;
@@ -2564,12 +2565,12 @@ void drawMenuPanel(uint16_t green, uint16_t text, uint16_t panel) {
     drawPanelFrame("AVANCÉ");
     char rotation[20];
     snprintf(rotation, sizeof(rotation), "ROTATION %d°", screenRotation);
-    const char* labels[] = {maleVoice.load() ? "VOIX HOMME" : "VOIX FEMME", jokeMode == 3 ? "GAGS COCHONS" : jokeMode == 2 ? "GAGS TRASH" : jokeMode == 1 ? "GAGS MODÉRÉS" : "GAGS DOUX",
+    const char* labels[] = {maleVoice.load() ? "VOIX HOMME" : "VOIX FEMME",
                             autoNav.load() ? "BARRE AUTO" : "BARRE FIXE", rotation,
                             vaudNumbers.load() ? "VAUDOIS" : "FRANÇAIS", autoSleep.load() ? "VEILLE 5 MIN" : "SANS VEILLE",
                             alertMode == 2 ? "ALERTES + SON" : alertMode == 1 ? "ALERTES MUETTES" : "SANS ALERTE",
                             nightMode.load() ? "NUIT 22 H - 7 H" : "SANS NUIT"};
-    for (int i = 0; i < 8; ++i) drawButton(i % 2 ? rightX : leftX, 130 + i / 2 * 41, halfW, 36, labels[i], green, text);
+    for (int i = 0; i < 7; ++i) drawButton(i % 2 ? rightX : leftX, 130 + i / 2 * 41, i == 6 ? 304 : halfW, 36, labels[i], green, text);
     char owner[56];
     snprintf(owner, sizeof(owner), ownerName[0] ? "PROPRIÉTAIRE : %s" : "PROPRIÉTAIRE", ownerName);
     drawButton(leftX, 294, 304, 36, owner, green, text);
@@ -2647,11 +2648,13 @@ void drawMenuPanel(uint16_t green, uint16_t text, uint16_t panel) {
   }
 
   if (appView == AppView::Joke) {
-    constexpr const char* levels[] = {"GAG · DOUX", "GAG · MODÉRÉ", "GAG · TRASH", "GAG · COCHON"};
-    drawPanelFrame(levels[jokeMode.load()]);
-    drawTextCentered(240, 132, jokeStatus, green, 1);
-    if (jokeAnswer[0]) jokeMaxScroll = drawWrappedText(88, 164, 304, 8, jokeAnswer, text, jokeScroll);
-    else if (jokeRequested || jokeInProgress) drawTextCentered(240, 220, "Recherche en cours...", text, 1);
+    drawPanelFrame("GAG");
+    constexpr const char* levels[] = {"DOUX", "MODÉRÉ", "TRASH", "COCHON"};
+    for (int i = 0; i < 4; ++i) {
+      drawButton(88 + i * 77, 128, 73, 32, levels[i], i == jokeMode.load() ? rgb565(255, 166, 55) : green, text);
+    }
+    if (jokeAnswer[0]) jokeMaxScroll = drawWrappedText(88, 174, 304, 8, jokeAnswer, text, jokeScroll);
+    else drawTextCentered(240, 230, jokeStatus, text, 1);
     drawButton(leftX, bottomY, halfW, bottomH, "ENCORE", green, text);
     drawButton(rightX, bottomY, halfW, bottomH, "RETOUR", green, text);
     return;
@@ -4089,6 +4092,8 @@ void fetchAircraftAnecdote(const AnecdoteRequest& plane) {
 void requestJoke() {
   if (jokeRequested || jokeInProgress) return;
   cancelVoice();
+  jokeAskedMode = jokeMode;
+  jokeDone = false;
   speakJoke = true;
   jokeScroll = 0;
   jokeMaxScroll = 0;
@@ -5426,7 +5431,9 @@ void serviceVoice() {
     speakWeather = false;
     if (appView == AppView::Weather && weatherCode >= 0) toggleSpeech(weatherSpeech());
   }
-  if (jokeDone.exchange(false) && speakJoke && appView == AppView::Joke) {
+  // Niveau change pendant qu'un gag arrivait : on redemande au bon niveau.
+  if (appView == AppView::Joke && jokeAskedMode != jokeMode && !jokeRequested && !jokeInProgress) requestJoke();
+  if (jokeAskedMode == jokeMode && jokeDone.exchange(false) && speakJoke && appView == AppView::Joke) {
     speakJoke = false;
     if (jokeAnswer[0]) toggleSpeech(spokenJoke);
   }
@@ -5464,6 +5471,17 @@ void handleTap(uint16_t x, uint16_t y) {
   Serial.printf("[TOUCH] tap x=%u y=%u menu=%d selected=%d\n", x, y, menuOpen, selectedPlane);
 
   if (appView != AppView::Radar) {
+    if (appView == AppView::Joke && inRect(x, y, 88, 124, 308, 40)) {
+      const int mode = min((x - 88) / 77, 3);
+      if (mode == jokeMode) return;
+      cancelVoice();
+      jokeMode = mode;  // serviceVoice demande aussitot un gag de ce niveau
+      if (prefs.begin("flightdesk", false)) {
+        prefs.putUChar("joke_mode", mode);
+        prefs.end();
+      }
+      return;
+    }
     if (appView == AppView::Joke || appView == AppView::Weather) {
       if (inRect(x, y, 88, 336, 152, 46)) {
         if (appView == AppView::Joke) requestJoke();
@@ -5537,22 +5555,15 @@ void handleTap(uint16_t x, uint16_t y) {
           ownerKeyboard = true;
           return;
         }
-        for (int i = 0; i < 8; ++i) {
-          if (!inRect(x, y, i % 2 ? 244 : 88, 130 + i / 2 * 41, 148, 36)) continue;
+        for (int i = 0; i < 7; ++i) {
+          if (!inRect(x, y, i % 2 ? 244 : 88, 130 + i / 2 * 41, i == 6 ? 304 : 148, 36)) continue;
           switch (i) {
             case 0: togglePreference(maleVoice, "male_voice"); break;
-            case 1: 
-              jokeMode = (jokeMode + 1) % 4;
-              if (prefs.begin("flightdesk", false)) {
-                prefs.putUChar("joke_mode", jokeMode);
-                prefs.end();
-              }
-              break;
-            case 2: togglePreference(autoNav, "nav_auto_hide"); break;
-            case 3: rotationOpen = true; break;
-            case 4: togglePreference(vaudNumbers, "vaud_numbers"); break;
-            case 5: togglePreference(autoSleep, "auto_sleep"); break;
-            case 6:
+            case 1: togglePreference(autoNav, "nav_auto_hide"); break;
+            case 2: rotationOpen = true; break;
+            case 3: togglePreference(vaudNumbers, "vaud_numbers"); break;
+            case 4: togglePreference(autoSleep, "auto_sleep"); break;
+            case 5:
               alertMode = (alertMode + 2) % 3;  // son, sans son, aucune
               if (prefs.begin("flightdesk", false)) {
                 prefs.putUChar("alert_mode", alertMode);
