@@ -21,11 +21,12 @@ d'avion.
 - La fiche affiche le départ et l'arrivée lorsque connus. Touche la photo
   pour l'agrandir. La carte et les images sont chargées par Wi-Fi.
 - **RÉGL** permet de saisir un NPA, modifier le rayon et régler la luminosité.
-  **PREFS** permet de choisir **GAGS DOUX** (par défaut) ou **GAGS LOURDS** et de régler le périmètre de l’assistant.
+  **PREFS** permet de choisir **GAGS DOUX** (par défaut), **GAGS MODÉRÉS**, **GAGS TRASH** ou **GAGS COCHONS**, et de régler le périmètre de l’assistant.
 - **DÉTAILS** et **GAG** affichent du texte que l'on peut faire défiler. Les gags
   viennent de Gemini avec une réserve locale en cas de panne. Leur historique évite les répétitions et survit au redémarrage.
 - **IA → ÉCRIRE** ouvre le clavier tactile. Gemini garde les huit derniers
-  échanges en mémoire pendant la session. Il utilise les nombres vaudois.
+  échanges en mémoire pendant la session. Il utilise les nombres vaudois ou français,
+  selon **RÉGL → PREFS**.
 - **MÉTÉO** affiche les conditions locales et les prévisions sur trois jours.
 
 La barre du radar se masque après 8 secondes. Le premier toucher la fait
@@ -35,7 +36,7 @@ visible, de régler le volume et de choisir la voix homme ou femme.
 Après confirmation manuelle du câblage et démarrage de l’I2S, le micro de
 la fiche avion ou de la fenêtre IA ouvre une conversation : il attend une phrase,
 s’arrête après une seconde de silence (12 s au plus) et se rallume après chaque
-réponse. Un deuxième appui, le clavier ou FERMER le coupe. Il se met en pause après
+réponse. Un deuxième appui, le clavier ou RETOUR le coupe. Il se met en pause après
 deux minutes sans parole. Rien n’est envoyé tant que personne ne parle.
 La question audio est envoyée à Gemini avec le contexte du radar et les
 échanges précédents. La fiche cible le vol choisi et la commande IA du
@@ -45,14 +46,22 @@ Gemini lit les réponses, anecdotes et gags. **ÉCOUTER** relance la lecture
 ou lit les prévisions météo. **STOP** interrompt la lecture. Les indications
 colorées sur l’écran signalent l’écoute, la préparation et la lecture.
 Le firmware ne pilote pas les LED internes propres à la Ball. La synthèse
-vocale conserve les accents et emploie les nombres vaudois. L’audio arrive en
+vocale conserve les accents et suit le choix **VAUDOIS** ou **FRANÇAIS**. L’audio arrive en
 flux à 24 kHz, est converti à 16 kHz et se lit pendant le téléchargement.
 
 **RÉGL → PREFS → ROTATION** tourne l’écran au degré près, tactile compris.
 Hors 0°, l’affichage est plus lent. Secours : `http://<ip>:8081/display/rotation?deg=0`.
 
+**VEILLE 5 MIN** éteint l’écran après cinq minutes sans toucher ni parole, arrête
+les téléchargements et ralentit le Wi-Fi et le processeur. Le premier toucher rallume
+sans rien sélectionner. La carte reste sous tension : ce n’est pas un arrêt complet.
+Commande de test : `/display/sleep?on=1` ou `on=0`.
+
+**PROPRIÉTAIRE** ouvre le clavier. Le nom s’affiche au démarrage et dans **RÉGL → INFO**,
+et n’est envoyé à aucun service.
+
 La carte utilise les données [OpenStreetMap](https://www.openstreetmap.org/copyright),
-distribuées sous licence ODbL. Le trafic provient dans l'ordre d'[adsb.fi](https://adsb.fi/),
+distribuées sous licence ODbL. Le crédit s’affiche au démarrage et dans **RÉGL → INFO**. Le trafic provient dans l'ordre d'[adsb.fi](https://adsb.fi/),
 d'adsb.lol et d'Airplanes.live.
 
 ## Configuration Gemini

@@ -299,8 +299,17 @@ uint8_t backlightPercent = 78;
 int screenRotation = 0;             // degres, sens horaire
 FrameRotation screenTransform(480, 0);
 bool rotationOpen = false;
+bool infoOpen = false, wifiOpen = false;
+bool ownerKeyboard = false;
+String ownerInput;
+char ownerName[25] = "";
+std::atomic<bool> vaudNumbers{true};
+std::atomic<bool> autoSleep{true};   // veille apres 5 minutes sans activite
+constexpr uint32_t kSleepAfterMs = 5 * 60 * 1000;
+bool sleeping = false;
+uint32_t lastActivityMs = 0;
 uint32_t frameMs = 0, presentMs = 0;  // durees moyennes d'une image et de son envoi
-std::atomic<bool> trashJokes{false};
+std::atomic<uint8_t> jokeMode{0};  // 0 doux, 1 modere, 2 trash, 3 cochon
 std::atomic<bool> openAssistant{true};
 bool preferencesOpen = false;
 bool photoOpen = false;
@@ -2266,10 +2275,10 @@ String weatherSpeech() {
 void drawAssistantKeyboard(uint16_t green, uint16_t text) {
   fillRoundRect(55, 87, 370, 315, 18, rgb565(8, 20, 24));
   drawRoundRect(55, 87, 370, 315, 18, green);
-  drawTextCentered(240, 105, "ECRIRE A GEMINI", green, 2);
-  String preview = assistantInput;
+  drawTextCentered(240, 105, ownerKeyboard ? "PROPRIETAIRE" : "ECRIRE A GEMINI", green, 2);
+  String preview = ownerKeyboard ? ownerInput : assistantInput;
   while (preview.length() && textWidth(preview.c_str(), 1) > 314) preview.remove(0, 1);
-  drawText(83, 132, preview.length() ? preview.c_str() : "Ta question", text);
+  drawText(83, 132, preview.length() ? preview.c_str() : ownerKeyboard ? "Ton nom" : "Ta question", text);
   const auto rows = assistantNumeric ? kAssistantDigits : kAssistantLetters;
   for (int row = 0; row < 3; ++row) {
     const int count = strlen(rows[row]);
@@ -2283,7 +2292,7 @@ void drawAssistantKeyboard(uint16_t green, uint16_t text) {
   drawButton(149, 288, 184, 36, "ESPACE", green, text);
   drawButton(344, 288, 56, 36, "<", green, text);
   drawButton(108, 344, 114, 33, "RETOUR", green, text);
-  drawButton(258, 344, 114, 33, "ENVOYER", green, text);
+  drawButton(258, 344, 114, 33, ownerKeyboard ? "OK" : "ENVOYER", green, text);
 }
 
 void drawMicrophone(int x, int y, uint16_t green, uint16_t text) {
@@ -2325,7 +2334,7 @@ void drawMenuPanel(uint16_t green, uint16_t text, uint16_t panel) {
     }
     return;
   }
-  if (appView == AppView::Assistant && assistantKeyboard) {
+  if ((appView == AppView::Assistant && assistantKeyboard) || (appView == AppView::Settings && ownerKeyboard)) {
     drawAssistantKeyboard(green, text);
     return;
   }
@@ -2349,56 +2358,73 @@ void drawMenuPanel(uint16_t green, uint16_t text, uint16_t panel) {
     fillRoundRect(72, 96, 336, 276, 22, rgb565(8, 20, 24));
     drawRoundRect(72, 96, 336, 276, 22, green);
     drawTextCentered(240, 120, "PREFERENCES", green, 2);
-    drawButton(100, 148, 280, 32, trashJokes.load() ? "GAGS LOURDS" : "GAGS DOUX", green, text);
-    drawButton(100, 184, 280, 32, openAssistant.load() ? "IA LIBRE" : "IA AVIATION", green, text);
-    drawButton(100, 220, 280, 32, autoNav.load() ? "BARRE AUTO" : "BARRE FIXE", green, text);
-    drawButton(100, 256, 136, 32, maleVoice.load() ? "VOIX HOMME" : "VOIX FEMME", green, text);
     char rotation[20];
     snprintf(rotation, sizeof(rotation), "ROTATION %d", screenRotation);
-    drawButton(244, 256, 136, 32, rotation, green, text);
-    drawButton(100, 292, 47, 32, "-", green, text);
-    drawButton(333, 292, 47, 32, "+", green, text);
-    char volume[24];
-    snprintf(volume, sizeof(volume), "VOLUME %u %%", audioVolume());
-    drawTextCentered(240, 301, volume, text, 1);
-    drawButton(177, 329, 126, 32, "RETOUR", green, text);
+    const char* labels[] = {maleVoice.load() ? "VOIX HOMME" : "VOIX FEMME", jokeMode == 3 ? "GAGS COCHONS" : jokeMode == 2 ? "GAGS TRASH" : jokeMode == 1 ? "GAGS MODERES" : "GAGS DOUX",
+                            openAssistant.load() ? "IA LIBRE" : "IA AVIATION", autoNav.load() ? "BARRE AUTO" : "BARRE FIXE",
+                            vaudNumbers.load() ? "VAUDOIS" : "FRANCAIS", rotation,
+                            autoSleep.load() ? "VEILLE 5 MIN" : "SANS VEILLE", "PROPRIETAIRE"};
+    for (int i = 0; i < 8; ++i) drawButton(100 + i % 2 * 144, 150 + i / 2 * 43, 136, 36, labels[i], green, text);
+    drawButton(177, 328, 126, 33, "RETOUR", green, text);
     return;
   }
   blendRoundRect(72, 96, 336, 276, 22, rgb565(0, 10, 9), 232);
   drawRoundRect(72, 96, 336, 276, 22, rgb565(62, 176, 98));
   if (appView == AppView::Settings) {
-    drawTextCentered(240, 120, "REGLAGES", green, 2);
-    drawText(100, 151, "CODE POSTAL", text, 1);
-    fillRoundRect(154, 159, 172, 36, 10, rgb565(12, 26, 16));
-    drawRoundRect(154, 159, 172, 36, 10, green);
-    drawTextCentered(240, 168, currentPostal, green, 2);
-    drawText(100, 199, "RAYON RADAR", text, 1);
+    if (infoOpen) {
+      drawTextCentered(240, 120, "INFO", green, 2);
+      drawTextCentered(240, 158, "Cree par Romain Jeanneret", text, 1);
+      if (ownerName[0]) {
+        drawTextCentered(240, 188, "Proprietaire", green, 0);
+        drawTextCentered(240, 202, ownerName, text, 1);
+      }
+      drawTextCentered(240, 238, "Carte (c) OpenStreetMap", text, 1);
+      drawTextCentered(240, 260, "openstreetmap.org/copyright", text, 0);
+      drawTextCentered(240, 282, "Meteo Open-Meteo.com", text, 1);
+      drawButton(177, 328, 126, 33, "RETOUR", green, text);
+      return;
+    }
+    if (wifiOpen) {
+      drawTextCentered(240, 120, "CONFIG. WI-FI", green, 2);
+      drawTextCentered(240, 156, WiFi.status() == WL_CONNECTED ? activeWifiSsid() : "WIFI HORS LIGNE", text, 1);
+      if (setupPortalActive && setupApStarted) {
+        drawTextCentered(240, 188, "REJOINS CE RESEAU", green, 0);
+        drawTextCentered(240, 204, "FlightDesk-Setup", text, 1);
+        drawTextCentered(240, 232, "MOT DE PASSE", green, 0);
+        drawTextCentered(240, 248, setupApPassword, text, 1);
+        drawTextCentered(240, 282, "http://192.168.4.1", text, 1);
+      } else {
+        drawTextCentered(240, 220, "AP INDISPONIBLE", text, 1);
+      }
+      drawButton(177, 328, 126, 33, "RETOUR", green, text);
+      return;
+    }
+    drawTextCentered(240, 112, "REGLAGES", green, 2);
+    drawButton(100, 142, 136, 31, "INFO", green, text);
+    drawButton(244, 142, 136, 31, "PREFS", green, text);
+    char npa[16];
+    snprintf(npa, sizeof(npa), "NPA %s", currentPostal);
+    drawButton(154, 178, 172, 31, npa, green, text);
     constexpr int ranges[] = {20, 50, 100, 250};
     for (int i = 0; i < 4; ++i) {
       const int x = 100 + i * 72;
       const bool active = radarRangeKm == ranges[i];
-      fillRoundRect(x, 214, 64, 34, 11, active ? rgb565(19, 63, 30) : rgb565(14, 19, 16));
-      drawRoundRect(x, 214, 64, 34, 11, active ? green : rgb565(55, 75, 58));
-      char range[5];
+      fillRoundRect(x, 214, 64, 33, 11, active ? rgb565(19, 63, 30) : rgb565(14, 19, 16));
+      drawRoundRect(x, 214, 64, 33, 11, active ? green : rgb565(55, 75, 58));
+      char range[8];
       snprintf(range, sizeof(range), "%d", ranges[i]);
       drawTextCentered(x + 32, 225, range, active ? green : text, 1);
     }
-    char brightness[40];
-    snprintf(brightness, sizeof(brightness), "LUMINOSITE %u %%", backlightPercent);
-    drawTextCentered(240, 268, brightness, text, 1);
-    drawButton(100, 256, 47, 33, "-", green, text);
-    drawButton(333, 256, 47, 33, "+", green, text);
-    drawButton(192, 296, 96, 30, "PREFS", green, text);
-    fillRoundRect(100, 296, 84, 30, 10, rgb565(12, 26, 16));
-    drawRoundRect(100, 296, 84, 30, 10, green);
-    drawTextCentered(142, 306, "WI-FI", text, 1);
-    drawButton(296, 296, 84, 30, "FERMER", green, text);
-    if (setupPortalActive) {
-      drawTextCentered(240, 337, "FlightDesk-Setup  192.168.4.1", text, 1);
-      drawTextCentered(240, 352, setupApPassword, green, 1);
-    } else {
-      drawTextCentered(240, 344, WiFi.status() == WL_CONNECTED ? activeWifiSsid() : "WIFI HORS LIGNE", text, 1);
+    char level[24];
+    for (int i = 0; i < 2; ++i) {
+      const int y = 253 + i * 36;
+      snprintf(level, sizeof(level), i ? "VOLUME %u %%" : "LUMINOSITE %u %%", i ? audioVolume() : backlightPercent);
+      drawTextCentered(240, y + 10, level, text, 1);
+      drawButton(100, y, 47, 31, "-", green, text);
+      drawButton(333, y, 47, 31, "+", green, text);
     }
+    drawButton(100, 326, 136, 31, "WI-FI", green, text);
+    drawButton(244, 326, 136, 31, "FERMER", green, text);
     return;
   }
 
@@ -2409,12 +2435,12 @@ void drawMenuPanel(uint16_t green, uint16_t text, uint16_t panel) {
     else if (jokeRequested || jokeInProgress) drawTextCentered(240, 220, "Recherche en cours...", text, 1);
     drawButton(87, 304, 102, 34, "ENCORE", green, text);
     drawListen(195, 304, green, text);
-    drawButton(291, 304, 100, 34, "FERMER", green, text);
+    drawButton(291, 304, 100, 34, "RETOUR", green, text);
     return;
   }
 
   if (appView == AppView::Weather) {
-    drawTextCentered(240, 112, "METEO LOCALE", green, 2);
+    drawTextCentered(240, 112, "METEO", green, 2);
     if (weatherCode >= 0) {
       char line[48];
       snprintf(line, sizeof(line), "%.0f C", weatherTemperatureC);
@@ -2442,10 +2468,9 @@ void drawMenuPanel(uint16_t green, uint16_t text, uint16_t panel) {
     } else {
       drawTextCentered(240, 201, weatherStatus, text, 1);
     }
-    drawTextCentered(240, 286, "Source: Open-Meteo", green, 0);
-    drawButton(87, 304, 102, 34, "ACTUALISER", green, text);
+    drawButton(87, 304, 102, 34, "MAJ", green, text);
     drawListen(195, 304, green, text);
-    drawButton(291, 304, 100, 34, "FERMER", green, text);
+    drawButton(291, 304, 100, 34, "RETOUR", green, text);
     return;
   }
 
@@ -2467,7 +2492,7 @@ void drawMenuPanel(uint16_t green, uint16_t text, uint16_t panel) {
   }
   drawButton(94, 335, 92, 31, "CONFIG", green, text);
   drawButton(192, 335, 92, 31, "ECRIRE", green, text);
-  drawButton(290, 335, 92, 31, "FERMER", green, text);
+  drawButton(290, 335, 92, 31, "RETOUR", green, text);
 }
 
 void drawButton(int x, int y, int w, int h, const char* label, uint16_t border, uint16_t text) {
@@ -2540,7 +2565,7 @@ void drawEnlargedPhoto(uint16_t green, uint16_t text) {
 void drawAircraftAnecdote(uint16_t green, uint16_t text) {
   blendRoundRect(48, 82, 384, 316, 20, rgb565(0, 10, 9), 243);
   drawRoundRect(48, 82, 384, 316, 20, green);
-  drawText(76, 104, "ANECDOTES", green, 2);
+  drawText(76, 104, "DETAILS", green, 2);
   drawText(76, 132, anecdoteCallsign, text, 1);
   drawText(76, 158, anecdoteStatus, green, 1);
   if (anecdoteAnswer[0]) anecdoteMaxScroll = drawWrappedText(76, 183, 328, 9, anecdoteAnswer, text, anecdoteScroll);
@@ -2912,7 +2937,7 @@ void drawRadarFrame() {
                    trafficFetchFailed ? "TRAFIC HORS LIGNE" : "ATTENTE TRAFIC", sizeof(age));
       drawButton(150, 316, 180, 30, age, green, text);
     }
-    if (mapReady) drawTextCentered(240, 412, "(c) OpenStreetMap", text, 0);
+    else if (visibleAircraftCount() == 0) drawTextCentered(240, 325, "AUCUN AVION", text, 1);
   }
 
   if (capturing || speechBusy() || (voiceNotice[0] && int32_t(noticeUntil - millis()) > 0)) {
@@ -2933,7 +2958,7 @@ void drawRadarFrame() {
 }
 
 void applyBacklight() {
-  ledcWrite(1, (1023U * backlightPercent + 50) / 100);
+  ledcWrite(1, sleeping ? 0 : (1023U * backlightPercent + 50) / 100);
 }
 
 void initBacklight() {
@@ -2953,6 +2978,30 @@ void changeBrightness(int offset) {
   }
 }
 
+// Veille : l'ecran s'eteint, le radar et les telechargements s'arretent, le Wi-Fi et le
+// processeur ralentissent. Rien n'est redemarre, donc le reveil au toucher est immediat.
+void enterSleep() {
+  if (sleeping) return;
+  sleeping = true;
+  applyBacklight();
+  WiFi.setSleep(true);
+  setCpuFrequencyMhz(80);
+}
+
+void leaveSleep() {
+  lastActivityMs = millis();
+  if (!sleeping) return;
+  setCpuFrequencyMhz(240);
+  WiFi.setSleep(false);
+  lastTrafficFetchMs = lastTrafficAnimationMs = 0;
+  wifiLostSinceMs = 0;
+  navActivity = millis();
+  expireTraffic(millis());
+  drawRadarFrame();
+  sleeping = false;
+  applyBacklight();
+}
+
 void togglePreference(std::atomic<bool>& setting, const char* key) {
   const bool value = !setting.load();
   setting.store(value);
@@ -2967,7 +3016,13 @@ void drawBootCredit() {
   fillRect(0, 0, kWidth, kHeight, rgb565(5, 15, 21));
   const uint16_t title = rgb565(156, 238, 205);
   const uint16_t text = rgb565(238, 244, 239);
-  drawTextCentered(240, 195, "FlightDesk", title, 3);
+  drawTextCentered(240, 180, "FLIGHTDESK", title, 3);
+  drawTextCentered(240, 286, "(c) OpenStreetMap", title, 1);
+  if (ownerName[0]) {
+    char owner[48];
+    snprintf(owner, sizeof(owner), "Proprietaire : %s", ownerName);
+    drawTextCentered(240, 322, owner, text, 1);
+  }
   const char* credit = "Cree par Romain Jeanneret";
   const int x = 240 - textWidth(credit, 2) / 2;
   drawText(x, 246, credit, text, 2);
@@ -3396,6 +3451,25 @@ String localizeVaudNumbers(String text) {
   return spoken;
 }
 
+// Sens inverse, pour un texte deja ecrit avec septante, huitante ou nonante.
+String localizeFranceNumbers(String text) {
+  String lower = text;
+  lower.toLowerCase();
+  lower.replace("-", " ");
+  for (int number = 99; number >= 70; --number) {
+    String phrase = vaudNumber(number);
+    phrase.replace("-", " ");
+    replaceSpeechWords(text, lower, phrase, number == 80 ? "quatre-vingts" : franceCompound(number));
+  }
+  return text;
+}
+
+// Consigne donnee a Gemini pour les nombres.
+const char* numberRule() {
+  return vaudNumbers.load() ? "utilise septante, huitante et nonante"
+                            : "utilise soixante-dix, quatre-vingts et quatre-vingt-dix";
+}
+
 String speechText(const String &text) {
   String clean = text;
   clean.replace("\n", " ");
@@ -3404,7 +3478,7 @@ String speechText(const String &text) {
   clean.replace("km/h", "kilomètres à l’heure");
   clean.replace(" km", " kilomètres");
   clean.trim();
-  return localizeVaudNumbers(clean);
+  return vaudNumbers.load() ? localizeVaudNumbers(clean) : localizeFranceNumbers(clean);
 }
 
 bool ensureTlsClock() {
@@ -3437,9 +3511,10 @@ void fetchSpeech() {
   line["text"] = text;
   JsonObject delivery = line["annotations"].add<JsonObject>();
   delivery["type"] = "speech_metadata";
-  delivery["style"] = "Parle en français de France, avec une articulation claire et naturelle. "
-                       "Marque une brève pause entre les phrases, sans ralentir le débit. "
-                       "Prononce les nombres vaudois tels qu’ils sont écrits.";
+  String style = "Parle en français de France, avec une articulation claire et naturelle. "
+                 "Marque une brève pause entre les phrases, sans ralentir le débit.";
+  if (vaudNumbers.load()) style += " Prononce les nombres vaudois tels qu’ils sont écrits.";
+  delivery["style"] = style;
   request["response_format"]["type"] = "audio";
   request["response_format"]["mime_type"] = "audio/l16";
   // En flux, l'API refuse 16 kHz (HTTP 400) : conversion locale au fil de l'eau.
@@ -3586,7 +3661,7 @@ void fetchAircraftAnecdote(const AnecdoteRequest& plane) {
     }
   }
 
-  String prompt = "En francais, utilise septante, huitante et nonante. Donne exactement deux anecdotes courtes sur le modele ou la compagnie de cet avion. "
+  String prompt = String("En francais, ") + numberRule() + ". Donne exactement deux anecdotes courtes sur le modele ou la compagnie de cet avion. "
                   "Maximum 300 caracteres au total, sans titre ni markdown. "
                   "N'invente aucun fait sur cet exemplaire, sa destination ou son histoire. "
                   "Si le modele est inconnu, dis que les donnees sont insuffisantes. ";
@@ -3685,10 +3760,28 @@ constexpr const char *rough_jokes[] = {
   "La compagnie a perdu ma valise et m’a offert dix francs. À l’aéroport, ça m’a remboursé la moitié de ma dignité.",
 };
 
+constexpr const char *medium_jokes[] = {
+  "La compagnie s’excuse pour le retard et nous remercie de notre patience. Quelle patience ? On était enfermés.",
+  "Mon voisin a pris les deux accoudoirs dès le décollage. À l’atterrissage, je crois qu’on était légalement mariés.",
+  "J’ai choisi le siège au fond pour être tranquille. J’ai surtout appris le prénom de tous ceux qui attendaient les toilettes.",
+  "Le billet coûtait dix-neuf francs. Avec la valise, le siège et le café, j’ai presque racheté la compagnie.",
+  "À l’atterrissage, certains applaudissent le pilote. Vu le prix du sandwich, moi, j’attendais plutôt des excuses.",
+};
+
+constexpr const char *naughty_jokes[] = {
+  "Ils ont voulu s’envoyer en l’air dans les toilettes de l’avion. Vu la place, ils ont surtout fait l’amour au sèche-mains.",
+  "Le commandant annonce : on va secouer un peu, restez attachés. Au rang douze, un couple a répondu : comme à la maison.",
+  "Ma femme voulait sept heures de plaisir sans interruption. Je lui ai offert un vol long-courrier sans moi.",
+  "À la fouille, l’agent m’a palpé partout, sans un mot. C’est mon rendez-vous le plus chaud depuis deux ans.",
+  "Au contrôle, ma valise s’est mise à vibrer. Vingt personnes ont ri, et ma belle-mère a dit : c’est la mienne.",
+};
+
 void fallbackJoke() {
-  const bool rough = trashJokes.load();
-  const auto jokes = rough ? rough_jokes : aviation_jokes;
-  const size_t count = rough ? sizeof(rough_jokes)/sizeof(*rough_jokes) :
+  const int mode = jokeMode.load();
+  const auto jokes = mode == 3 ? naughty_jokes : mode == 2 ? rough_jokes : mode == 1 ? medium_jokes : aviation_jokes;
+  const size_t count = mode == 3 ? sizeof(naughty_jokes)/sizeof(*naughty_jokes) :
+                       mode == 2 ? sizeof(rough_jokes)/sizeof(*rough_jokes) :
+                       mode == 1 ? sizeof(medium_jokes)/sizeof(*medium_jokes) :
                                sizeof(aviation_jokes)/sizeof(*aviation_jokes);
   const size_t start = esp_random() % count;
   for (size_t i = 0; i < count; ++i) {
@@ -3718,14 +3811,26 @@ void fetchJoke() {
       return;
     }
   }
-  String prompt = trashJokes.load()
+  const int mode = jokeMode.load();
+  String prompt = mode == 3
+      ? "Écris une blague cochonne pour adultes, en français, sur une situation en avion ou à l’aéroport. "
+        "Humour grivois de comptoir : sous-entendus coquins, quiproquos, une vraie chute. "
+        "Uniquement entre adultes consentants, sans description crue d’un acte sexuel. "
+        "Pas de devinette ni de morale. "
+      : mode == 2
       ? "Écris une blague trash pour adultes, en français, sur une situation en avion ou à l’aéroport. "
         "Humour noir, absurde ou méchant avec une vraie chute. Tu peux jurer franchement. "
         "Une situation banale dérape, ou une remarque bien vacharde change tout. "
         "Pas de devinette, de calembour ni de morale. "
+      : mode == 1
+      ? "Écris une blague piquante, en français, sur une situation en avion ou à l’aéroport. "
+        "Ironie, moquerie et mauvaise foi bienvenues, avec une vraie chute. "
+        "Pas de gros mots, de sexe, de mort ni d’humour noir. Pas de devinette, de calembour ni de morale. "
       : "Raconte une blague volontairement très nulle sur les avions, en français, sans vulgarité. ";
   prompt += "Deux phrases maximum, 220 caractères maximum, sans titre, sans Markdown ni emoji. "
-            "Utilise septante, huitante et nonante. Évite ces chutes déjà racontées : ";
+            "Pour les nombres, ";
+  prompt += numberRule();
+  prompt += ". Évite ces chutes déjà racontées : ";
   for (int i = 0; i < jokeHistoryCount; ++i) {
     prompt += "\n- ";
     prompt += jokeHistory[i];
@@ -3892,8 +3997,11 @@ void loadLocationSettings() {
                      ? savedRange : 50;
   backlightPercent = constrain(static_cast<int>(prefs.getUChar("brightness", 78)), 10, 100);
   setScreenRotation(prefs.getUShort("rotation", 0), false);
-  trashJokes.store(prefs.getBool("trash_jokes", false));
+  jokeMode.store(min<int>(prefs.getUChar("joke_mode", prefs.getBool("trash_jokes", false) ? 2 : 0), 3));
   openAssistant.store(prefs.getBool("open_assistant", true));
+  vaudNumbers.store(prefs.getBool("vaud_numbers", true));
+  autoSleep.store(prefs.getBool("auto_sleep", true));
+  copyClean(ownerName, sizeof(ownerName), prefs.getString("owner", "").c_str(), "");
   prefs.end();
   copyClean(homePostal, sizeof(homePostal), savedHomePostal.c_str(), "1188");
   copyClean(currentPostal, sizeof(currentPostal), npa.c_str(), "1188");
@@ -4022,9 +4130,13 @@ void handleStatus() {
   doc["rotation"] = screenRotation;
   doc["frame_ms"] = frameMs;
   doc["present_ms"] = presentMs;
-  doc["trash_jokes"] = trashJokes.load();
+  doc["joke_mode"] = jokeMode.load();
   doc["open_assistant"] = openAssistant.load();
-  doc["vaud_numbers"] = true;
+  doc["vaud_numbers"] = vaudNumbers.load();
+  doc["auto_sleep"] = autoSleep.load();
+  doc["sleeping"] = sleeping;
+  doc["idle_s"] = (millis() - lastActivityMs) / 1000;
+  doc["cpu_mhz"] = getCpuFrequencyMhz();
   doc["assistant_status"] = assistantStatus;
   doc["aircraft_visible"] = visibleAircraftCount();
   doc["traffic_received"] = lastTrafficReceived;
@@ -4320,6 +4432,10 @@ void startWifiPortal() {
                 WiFi.softAPIP().toString().c_str());
 }
 
+bool setupPortalInUse() {
+  return setupPortalActive && (wifiTrialStartedMs || wifiReconnectAtMs || WiFi.softAPgetStationNum() > 0);
+}
+
 void serviceWifi(uint32_t now) {
   if (wifiReconnectAtMs && static_cast<int32_t>(now - wifiReconnectAtMs) >= 0) {
     wifiReconnectAtMs = 0;
@@ -4364,7 +4480,10 @@ void serviceWifi(uint32_t now) {
     if (!wifiLostSinceMs) wifiLostSinceMs = now;
     if (now - wifiLostSinceMs >= 15000) {
       startWifiPortal();
-      if (appView == AppView::Radar && selectedPlane < 0 && !anecdoteOpen && !photoOpen) appView = AppView::Settings;
+      if (appView == AppView::Radar && selectedPlane < 0 && !anecdoteOpen && !photoOpen) {
+        appView = AppView::Settings;
+        wifiOpen = true;
+      }
     }
   }
 }
@@ -4726,13 +4845,25 @@ void handlePostalKeyboardTap(uint16_t x, uint16_t y) {
   }
 }
 
+void saveOwnerName() {
+  ownerInput.trim();
+  copyClean(ownerName, sizeof(ownerName), ownerInput.c_str(), "");
+  if (prefs.begin("flightdesk", false)) {
+    prefs.putString("owner", ownerName);
+    prefs.end();
+  }
+  ownerKeyboard = false;
+}
+
 void handleAssistantKeyboard(uint16_t x, uint16_t y) {
+  String& input = ownerKeyboard ? ownerInput : assistantInput;
   if (inRect(x, y, 108, 344, 114, 33)) {
-    assistantKeyboard = false;
+    assistantKeyboard = ownerKeyboard = false;
     return;
   }
   if (inRect(x, y, 258, 344, 114, 33)) {
-    submitAssistantQuestion();
+    if (ownerKeyboard) saveOwnerName();
+    else submitAssistantQuestion();
     return;
   }
   if (inRect(x, y, 80, 288, 58, 36)) {
@@ -4740,12 +4871,12 @@ void handleAssistantKeyboard(uint16_t x, uint16_t y) {
     return;
   }
   if (inRect(x, y, 344, 288, 56, 36)) {
-    if (assistantInput.length()) assistantInput.remove(assistantInput.length() - 1);
+    if (input.length()) input.remove(input.length() - 1);
     return;
   }
-  if (assistantInput.length() >= 240) return;
+  if (input.length() >= (ownerKeyboard ? sizeof(ownerName) - 1 : 240)) return;
   if (inRect(x, y, 149, 288, 184, 36)) {
-    assistantInput += ' ';
+    if (!ownerKeyboard || input.length()) input += ' ';
     return;
   }
   const auto rows = assistantNumeric ? kAssistantDigits : kAssistantLetters;
@@ -4754,8 +4885,11 @@ void handleAssistantKeyboard(uint16_t x, uint16_t y) {
     const int left = (kWidth - 34 * count) / 2;
     if (!inRect(x, y, left, kAssistantRowsY[row], count * 34, 37)) continue;
     char key = rows[row][(x - left) / 34];
-    if (assistantInput.length() && !assistantNumeric) key = tolower(key);
-    assistantInput += key;
+    // Un nom propre reprend une majuscule apres une espace ou un trait d'union.
+    const char previous = input.length() ? input[input.length() - 1] : '\0';
+    const bool capital = !previous || (ownerKeyboard && (previous == ' ' || previous == '-'));
+    if (!capital && !assistantNumeric) key = tolower(key);
+    input += key;
     return;
   }
 }
@@ -4927,6 +5061,14 @@ void handleTap(uint16_t x, uint16_t y) {
       return;
     }
     if (appView == AppView::Settings) {
+      if (ownerKeyboard) {
+        handleAssistantKeyboard(x, y);
+        return;
+      }
+      if (infoOpen || wifiOpen) {
+        if (inRect(x, y, 177, 328, 126, 33)) infoOpen = wifiOpen = false;
+        return;
+      }
       if (preferencesOpen && rotationOpen) {
         constexpr int steps[] = {-10, -1, 1, 10};
         for (int i = 0; i < 4; ++i) {
@@ -4937,37 +5079,56 @@ void handleTap(uint16_t x, uint16_t y) {
         return;
       }
       if (preferencesOpen) {
-        if (inRect(x, y, 100, 148, 280, 32)) togglePreference(trashJokes, "trash_jokes");
-        else if (inRect(x, y, 100, 184, 280, 32)) togglePreference(openAssistant, "open_assistant");
-        else if (inRect(x, y, 100, 220, 280, 32)) togglePreference(autoNav, "nav_auto_hide");
-        else if (inRect(x, y, 100, 256, 136, 32)) togglePreference(maleVoice, "male_voice");
-        else if (inRect(x, y, 244, 256, 136, 32)) rotationOpen = true;
-        else if (inRect(x, y, 100, 292, 47, 32)) changeVolume(-5);
-        else if (inRect(x, y, 333, 292, 47, 32)) changeVolume(5);
-        else if (inRect(x, y, 177, 329, 126, 32)) preferencesOpen = false;
+        if (inRect(x, y, 177, 328, 126, 33)) { preferencesOpen = false; return; }
+        for (int i = 0; i < 8; ++i) {
+          if (!inRect(x, y, 100 + i % 2 * 144, 150 + i / 2 * 43, 136, 36)) continue;
+          switch (i) {
+            case 0: togglePreference(maleVoice, "male_voice"); break;
+            case 1: 
+              jokeMode = (jokeMode + 1) % 4;
+              if (prefs.begin("flightdesk", false)) {
+                prefs.putUChar("joke_mode", jokeMode);
+                prefs.end();
+              }
+              break;
+            case 2: togglePreference(openAssistant, "open_assistant"); break;
+            case 3: togglePreference(autoNav, "nav_auto_hide"); break;
+            case 4: togglePreference(vaudNumbers, "vaud_numbers"); break;
+            case 5: rotationOpen = true; break;
+            case 6: togglePreference(autoSleep, "auto_sleep"); break;
+            default:
+              ownerInput = ownerName;
+              assistantNumeric = false;
+              ownerKeyboard = true;
+          }
+          return;
+        }
         return;
       }
       if (postalKeyboardOpen) {
         handlePostalKeyboardTap(x, y);
         return;
       }
-      if (inRect(x, y, 150, 153, 180, 48)) {
+      if (inRect(x, y, 154, 178, 172, 31)) {
         postalInput[0] = '\0';
         postalError[0] = '\0';
         postalKeyboardOpen = true;
         return;
       }
-      if (inRect(x, y, 100, 210, 280, 44)) {
+      if (inRect(x, y, 100, 214, 280, 33)) {
         constexpr int ranges[] = {20, 50, 100, 250};
         const int index = (x - 100) / 72;
         if (index < 4) setRadarRange(ranges[index]);
         return;
       }
-      if (inRect(x, y, 100, 256, 47, 33)) { changeBrightness(-10); return; }
-      if (inRect(x, y, 333, 256, 47, 33)) { changeBrightness(10); return; }
-      if (inRect(x, y, 100, 296, 84, 30)) { startWifiPortal(); return; }
-      if (inRect(x, y, 192, 296, 96, 30)) { preferencesOpen = true; return; }
-      if (inRect(x, y, 296, 296, 84, 30)) {
+      if (inRect(x, y, 100, 253, 47, 31)) { changeBrightness(-10); return; }
+      if (inRect(x, y, 333, 253, 47, 31)) { changeBrightness(10); return; }
+      if (inRect(x, y, 100, 289, 47, 31)) { changeVolume(-5); return; }
+      if (inRect(x, y, 333, 289, 47, 31)) { changeVolume(5); return; }
+      if (inRect(x, y, 100, 142, 136, 31)) { infoOpen = true; return; }
+      if (inRect(x, y, 244, 142, 136, 31)) { preferencesOpen = true; return; }
+      if (inRect(x, y, 100, 326, 136, 31)) { startWifiPortal(); wifiOpen = true; return; }
+      if (inRect(x, y, 244, 326, 136, 31)) {
         appView = AppView::Radar;
         return;
       }
@@ -5076,6 +5237,11 @@ void pollTouch() {
   static uint32_t lastReport = 0;
   if (updated) lastReport = now;
   else if (now - lastReport < 150 || wakingNav) return;
+  if (down) lastActivityMs = now;
+  if (down && sleeping) {  // ce premier toucher ne fait que rallumer
+    leaveSleep();
+    wakingNav = true;
+  }
   if (down && !touchWasDown && !wakingNav && appView == AppView::Radar &&
       !photoOpen && !anecdoteOpen && selectedPlane < 0 && !navVisible(now)) wakingNav = true;
   if (down || touchWasDown || wakingNav) navActivity = now;
@@ -5219,7 +5385,9 @@ void fetchAssistantReply() {
 
   JsonDocument request(&trafficJsonAllocator);
   String instruction = "Tu es FlightDesk. Réponds en français en quelques phrases et tiens compte des échanges précédents. "
-                       "Pour les nombres, utilise septante, huitante et nonante comme dans le canton de Vaud. ";
+                       "Pour les nombres, ";
+  instruction += numberRule();
+  instruction += ". ";
   if (openAssistant.load()) instruction += "Réponds sur tous les sujets. Utilise les informations du radar uniquement si la question le demande. ";
   else instruction += "Limite tes réponses à l’aviation et aux vols. ";
   const bool spoken = assistantAudio && assistantAudio[0];
@@ -5569,6 +5737,11 @@ void setup() {
   statusServer.on("/audio/echo", HTTP_GET, handleAudioEcho);
   statusServer.on("/audio/level", HTTP_GET, handleAudioLevel);
   statusServer.on("/display/rotation", HTTP_GET, handleDisplayRotation);
+  statusServer.on("/display/sleep", HTTP_GET, []() {
+    if (statusServer.arg("on") == "1") enterSleep();
+    else leaveSleep();
+    statusServer.send(200, "text/plain", sleeping ? "veille" : "allume");
+  });
   statusServer.on("/audio/lines", HTTP_GET, handleAudioLines);
   statusServer.on("/audio/loopback", HTTP_GET, handleAudioLoopback);
   statusServer.on("/audio/capture", HTTP_GET, handleAudioCapture);
@@ -5587,7 +5760,11 @@ void setup() {
   }
   bootMs = millis();
   navActivity = bootMs;
-  if (setupPortalActive && WiFi.status() != WL_CONNECTED) appView = AppView::Settings;
+  if (setupPortalActive && WiFi.status() != WL_CONNECTED) {
+    appView = AppView::Settings;
+    wifiOpen = true;
+  }
+  lastActivityMs = bootMs;
   printStatus();
   loadAudioSettings();
   // L'audio démarre plus tard dans loop() : l'OTA reste joignable même si l'I2S plante.
@@ -5649,6 +5826,19 @@ void loop() {
 
   if (setupPortalActive) {
     setupServer.handleClient();
+  }
+
+  if (speechBusy() || audioSpeechHeard() || (audioBusy() && !capturing) || (assistantBusy() && !capturing)) lastActivityMs = now;
+  if (!sleeping && autoSleep.load() && !setupPortalInUse() && int32_t(now - lastActivityMs) >= int32_t(kSleepAfterMs)) enterSleep();
+  if (sleeping) {
+    applyTrafficResult();
+    serviceVoice();
+    if (now - lastTouchPollMs >= 40) {
+      lastTouchPollMs = now;
+      pollTouch();
+    }
+    delay(20);  // laisse le processeur se reposer
+    return;
   }
 
   serviceWifi(now);
