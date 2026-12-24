@@ -16,7 +16,7 @@ struct VoiceLevel {
 
 inline VoiceLevel levelVoice(int16_t* samples, size_t count, float minSpeechRms, float maxGain) {
   constexpr size_t kWindow = 320;  // 20 ms à 16 kHz
-  constexpr size_t kMaxWindows = 256;
+  constexpr size_t kMaxWindows = 640;
   constexpr float kTargetRms = 5000.0f;  // environ -16 dBFS
   static float energy[kMaxWindows];
   VoiceLevel result;

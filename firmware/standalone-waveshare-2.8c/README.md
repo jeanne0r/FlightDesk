@@ -33,7 +33,10 @@ réapparaître sans sélectionner un avion. **RÉGL → PREFS** permet de la gar
 visible, de régler le volume et de choisir la voix homme ou femme.
 
 Après confirmation manuelle du câblage et démarrage de l’I2S, le micro de
-la fiche avion ou de la fenêtre IA enregistre trois secondes de parole.
+la fiche avion ou de la fenêtre IA ouvre une conversation : il attend une phrase,
+s’arrête après une seconde de silence (12 s au plus) et se rallume après chaque
+réponse. Un deuxième appui, le clavier ou FERMER le coupe. Il se met en pause après
+deux minutes sans parole. Rien n’est envoyé tant que personne ne parle.
 La question audio est envoyée à Gemini avec le contexte du radar et les
 échanges précédents. La fiche cible le vol choisi et la commande IA du
 radar utilise le vol suivi. Le clavier reste accessible sans matériel audio.

@@ -56,6 +56,8 @@ void audioFillStatus(JsonObject out);
 
 // Captures and playback run on the existing I2S task.
 bool audioCaptureQuestion();
+bool audioQuestionIdle();  // derniere ecoute terminee sans que personne parle
+bool audioSpeechHeard();   // quelqu'un est en train de parler
 // Ownership of encoded passes to the caller (free), including cancelled jobs.
 bool audioTakeQuestion(char*& encoded);
 // Lecture vocale en flux : Begin rend le tampon PCM 16 kHz (nullptr si occupe), Written

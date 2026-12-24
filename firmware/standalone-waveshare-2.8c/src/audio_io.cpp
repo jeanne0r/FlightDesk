@@ -1,5 +1,6 @@
 #include "audio_io.h"
 #include "voice_level.h"
+#include "speech_detector.h"
 
 #include <math.h>
 #include <atomic>
@@ -17,7 +18,7 @@ namespace {
 
 constexpr i2s_port_t kPort = I2S_NUM_0;
 constexpr size_t kBlockFrames = 256;                     // trames stéréo par bloc
-constexpr size_t kRecordCapacity = kAudioSampleRate * kAudioMaxRecordMs / 1000;
+constexpr size_t kRecordCapacity = kAudioSampleRate * 12;  // plus longue question
 
 enum class Job : uint8_t { None, Tone, Chime, Echo, Level, Question, Speech, Loopback, Lines };
 enum class State : uint8_t { Off, Idle, Playing, Recording, Measuring, Error };
@@ -25,6 +26,8 @@ enum class State : uint8_t { Off, Idle, Playing, Recording, Measuring, Error };
 std::atomic<Job> pendingJob{Job::None};
 std::atomic<bool> cancelVoice{false};
 std::atomic<bool> questionReady{false};
+std::atomic<bool> questionIdle{false};   // personne n'a parle avant la fin de l'attente
+std::atomic<bool> speechHeard{false};    // une phrase est en cours d'enregistrement
 char* questionData = nullptr;
 // Voix lue pendant son telechargement : la tache reseau remplit, la tache audio lit.
 // Tampon alloue une fois et garde, donc jamais libere sous les pieds de l'autre tache.
@@ -302,6 +305,63 @@ void recheckLines() {
   i2s_start(kPort);
 }
 
+// Attend une phrase, l'enregistre et s'arrete apres 1 s de silence (12 s au plus).
+// Rien ne quitte l'appareil tant que personne ne parle.
+size_t captureQuestion() {
+  constexpr size_t kWindow = SpeechDetector::kWindow;
+  constexpr size_t kPreroll = kWindow * 25;       // 0,5 s gardee avant le debut detecte
+  constexpr size_t kWaitLimit = kWindow * 100;
+  constexpr uint32_t kIdleMs = 120000;
+  questionIdle = false;
+  speechHeard = false;
+  if (!recordBuffer) return 0;
+
+  // Laisse passer la fin de la lecture encore presente dans les tampons et la piece.
+  size_t got = 0;
+  for (size_t left = kAudioSampleRate * 350 / 1000; left && !cancelVoice.load();) {
+    const size_t n = min(kBlockFrames, left);
+    if (i2s_read(kPort, ioBlock, n * 2 * sizeof(int32_t), &got, pdMS_TO_TICKS(500)) != ESP_OK || !got) return 0;
+    left -= n;
+  }
+
+  SpeechDetector detector(kSpeechFloor);
+  const uint32_t started = millis();
+  const int ch = micChannel < 0 ? 0 : micChannel;  // L/R a la masse : canal gauche
+  size_t total = 0, analysed = 0;
+  while (!cancelVoice.load()) {
+    if (i2s_read(kPort, ioBlock, kBlockFrames * 2 * sizeof(int32_t), &got, pdMS_TO_TICKS(500)) != ESP_OK || !got) {
+      ++i2sErrors;
+      lastError = "i2s_read";
+      return 0;
+    }
+    const size_t frames = min(got / (2 * sizeof(int32_t)), kRecordCapacity - total);
+    for (size_t i = 0; i < frames; ++i) {
+      recordBuffer[total++] = static_cast<int16_t>(
+          constrain(ioBlock[2 * i + ch] >> (16 - kMicPreShift), -32768, 32767));
+    }
+    while (analysed + kWindow <= total) {
+      const auto state = detector.feed(recordBuffer + analysed);
+      analysed += kWindow;
+      if (state == SpeechDetector::State::Speaking) speechHeard = true;
+      if (state == SpeechDetector::State::Finished) return analysed - kWindow * 35;  // silence final
+    }
+    if (total == kRecordCapacity) return total;
+    if (!speechHeard) {
+      if (millis() - started > kIdleMs) {
+        questionIdle = true;
+        return 0;
+      }
+      if (analysed >= kWaitLimit) {  // ne garde que la derniere demi-seconde
+        const size_t drop = analysed - kPreroll;
+        memmove(recordBuffer, recordBuffer + drop, (total - drop) * sizeof(int16_t));
+        total -= drop;
+        analysed -= drop;
+      }
+    }
+  }
+  return 0;
+}
+
 void runEcho(uint32_t ms) {
   if (!recordBuffer) {
     lastError = "no record buffer";
@@ -380,12 +440,12 @@ void audioTask(void*) {
         break;
       case Job::Question: {
         state = State::Recording;
-        const size_t count = readMic(recordBuffer, kAudioSampleRate * 3);
+        const size_t count = captureQuestion();
         questionData = nullptr;
-        const VoiceLevel level = levelVoice(recordBuffer, count, kSpeechFloor, kSpeechMaxGain);
+        const VoiceLevel level = levelVoice(recordBuffer, count, kSpeechFloor / 2, kSpeechMaxGain);
         lastEchoGain = level.gain * kMicPreGain;
         lastSpeechDbfs = toDbfs(level.speechRms / kMicPreGain);
-        if (count && !cancelVoice.load() && level.speechRms >= kSpeechFloor) {
+        if (count && !cancelVoice.load()) {
           const size_t capacity = 4 * ((count * sizeof(int16_t) + 2) / 3) + 1;
           questionData = static_cast<char*>(heap_caps_malloc(capacity, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
           size_t encodedLength = 0;
@@ -397,7 +457,8 @@ void audioTask(void*) {
             lastError = "question alloc/encode";
           }
         }
-        memset(recordBuffer, 0, kAudioSampleRate * 3 * sizeof(int16_t));
+        memset(recordBuffer, 0, kRecordCapacity * sizeof(int16_t));
+        speechHeard = false;
         questionReady.store(true);
         break;
       }
@@ -569,6 +630,9 @@ bool audioCaptureQuestion() {
   cancelVoice = false;
   return request(Job::Question, 0, 0);
 }
+
+bool audioQuestionIdle() { return questionIdle; }
+bool audioSpeechHeard() { return speechHeard; }
 
 bool audioTakeQuestion(char*& encoded) {
   if (!questionReady.load()) return false;
