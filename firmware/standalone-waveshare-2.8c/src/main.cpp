@@ -2543,30 +2543,52 @@ void drawWorld(uint16_t accent, uint16_t text) {
   const auto inside = [](int x, int y, int radius) {
     return (x - kRadarCx) * (x - kRadarCx) + (y - kRadarCy) * (y - kRadarCy) <= radius * radius;
   };
-  struct Box { int x, y, w; };
-  Box labels[kWorldAirportCount];
-  int labelCount = 0;
+  struct Box { int x, y, w, h; };
+  Box taken[2 * kWorldAirportCount + 1];  // points, noms et maison
+  int takenCount = 0;
+  Box dots[kWorldAirportCount];
+  int dotOf[kWorldAirportCount], dotCount = 0;
+  const auto add = [&](int cx, int cy, int radius) {
+    fillCircle(cx, cy, radius, accent);
+    taken[takenCount++] = {cx - radius, cy - radius, 2 * radius + 1, 2 * radius + 1};
+  };
   for (int i = 0; i < kWorldAirportCount; ++i) {
     int x, y;
     worldView.project(kWorldAirports[i].lat, kWorldAirports[i].lon, x, y);
     if (!inside(x, y, kRadarRadius - 6) || (worldView.region && y > 380)) continue;
-    fillCircle(x, y, worldView.region ? 4 : 2, accent);
-    if (!worldView.region) continue;
-    // Un nom qui en recouvrirait un autre est omis ; le point reste touchable.
-    const Box box = {x + 8, y - 6, textWidth(kWorldAirports[i].name, 1)};
-    bool free = inside(box.x + box.w, box.y, kRadarRadius - 4) && inside(box.x + box.w, box.y + 14, kRadarRadius - 4);
-    for (int k = 0; k < labelCount && free; ++k) {
-      free = box.x > labels[k].x + labels[k].w + 4 || labels[k].x > box.x + box.w + 4 || abs(box.y - labels[k].y) > 13;
-    }
-    if (!free) continue;
-    labels[labelCount++] = box;
-    drawText(box.x, box.y, kWorldAirports[i].name, text, 1);
+    add(x, y, worldView.region ? 4 : 2);
+    dotOf[dotCount] = i;
+    dots[dotCount++] = {x, y, 0, 0};
   }
-  int x, y;
-  worldView.project(homeLat, homeLon, x, y);
-  if (inside(x, y, kRadarRadius - 6)) fillCircle(x, y, worldView.region ? 5 : 3, orange);
+  int homeX, homeY;
+  worldView.project(homeLat, homeLon, homeX, homeY);
+  taken[takenCount++] = {homeX - 5, homeY - 5, 11, 11};
   if (worldView.region) {
-    drawTextCentered(kRadarCx, 30, "TOUCHE UN AÉROPORT OU UN LIEU", accent, 1);
+    // Nom a droite du point, sinon a gauche, dessous ou dessus ; omis s'il recouvre quelque chose.
+    for (int k = 0; k < dotCount; ++k) {
+      const char* name = kWorldAirports[dotOf[k]].name;
+      const int w = textWidth(name, 1), x = dots[k].x, y = dots[k].y;
+      const int places[][2] = {{x + 8, y - 6}, {x - 8 - w, y - 6}, {x - w / 2, y + 6}, {x - w / 2, y - 18}};
+      for (const auto& place : places) {
+        const Box box = {place[0], place[1], w, 12};
+        bool free = inside(box.x, box.y, kRadarRadius - 4) && inside(box.x + w, box.y, kRadarRadius - 4) &&
+                    inside(box.x, box.y + 12, kRadarRadius - 4) && inside(box.x + w, box.y + 12, kRadarRadius - 4) &&
+                    box.y > 46 && box.y < 374;
+        for (int t = 0; t < takenCount && free; ++t) {
+          const Box& other = taken[t];
+          free = box.x > other.x + other.w || other.x > box.x + box.w || box.y > other.y + other.h ||
+                 other.y > box.y + box.h;
+        }
+        if (!free) continue;
+        taken[takenCount++] = box;
+        drawText(box.x, box.y, name, text, 1);
+        break;
+      }
+    }
+  }
+  if (inside(homeX, homeY, kRadarRadius - 6)) fillCircle(homeX, homeY, worldView.region ? 5 : 3, orange);
+  if (worldView.region) {
+    drawTextCentered(kRadarCx, 30, "TOUCHE UN AÉROPORT OU UN LIEU", text, 1);
     drawButton(106, 390, 130, 34, "MONDE", accent, text);
     drawButton(244, 390, 130, 34, "RETOUR", accent, text);
   } else {
