@@ -519,7 +519,7 @@ std::atomic<uint32_t> voiceWaitMs{0}, voiceReplyMs{0}, voiceFirstMs{0}, voiceTot
 std::atomic<bool> voiceStarted{false};
 char voiceDetail[200] = "";  // message d'erreur renvoye par Gemini
 std::atomic<const char*> voiceError{""};
-String speechRequest, pendingSpeech, assistantTarget;
+String speechRequest, speechHints, pendingSpeech, assistantTarget;
 char* assistantAudio = nullptr;
 std::atomic<int> assistantHttp{0};
 String spokenJoke, spokenDetail, spokenAssistant;
@@ -3705,7 +3705,10 @@ void replaceSpeechWords(String &text, String &lower, const String &phrase, const
 // Une ligne par mot : « mot = comme on le dit ». Seule la voix s'en sert, pas l'ecran.
 String pronunciations;
 
-String applyPronunciations(String text) {
+// Consignes pour les mots presents dans ce texte. On ne reecrit pas le texte : la voix devine
+// un mot inconnu differemment a chaque fois, quelle que soit son orthographe.
+String pronunciationHints(const String& text) {
+  String hints;
   String lower = text;
   lower.toLowerCase();
   for (int start = 0; start < static_cast<int>(pronunciations.length());) {
@@ -3718,10 +3721,12 @@ String applyPronunciations(String text) {
     String word = line.substring(0, equal), spoken = line.substring(equal + 1);
     word.trim();
     spoken.trim();
+    const String shown = word;
     word.toLowerCase();
-    if (word.length() && spoken.length()) replaceSpeechWords(text, lower, word, spoken);
+    if (word.length() && spoken.length() && lower.indexOf(word) >= 0)
+      hints += " Le mot « " + shown + " » se prononce toujours exactement comme « " + spoken + " », à chaque fois.";
   }
-  return text;
+  return hints;
 }
 
 String localizeVaudNumbers(String text) {
@@ -3828,6 +3833,7 @@ void fetchSpeech() {
                  "Marque une brève pause entre les phrases, sans ralentir le débit.";
   if (vaudNumbers.load()) style += " Prononce les nombres vaudois tels qu’ils sont écrits.";
   style += " Lis aussi les prénoms et les noms à la française : la lettre « u » se dit comme dans « lune », jamais « ou ».";
+  style += speechHints;
   delivery["style"] = style;
   request["response_format"]["type"] = "audio";
   request["response_format"]["mime_type"] = "audio/l16";
@@ -4719,7 +4725,7 @@ void handleWords() {
                   "textarea,input{width:100%;box-sizing:border-box;font-size:18px;padding:10px;border-radius:10px}"
                   "button{width:100%;margin:8px 0;padding:14px;border:0;border-radius:12px;background:#58f07b;"
                   "color:#031009;font-size:18px;font-weight:800}</style><h2>Prononciation</h2>"
-                  "<p>Une ligne par mot : le mot, =, puis comment le dire.<br>Exemple : Payerne = Payairne</p>"
+                  "<p>Une ligne par mot : le mot, =, puis comment le dire.<br>De vrais mots français marchent le mieux.<br>Exemple : Payerne = paye air ne</p>"
                   "<form method=post><textarea name=mots rows=8>");
   html += htmlEscape(pronunciations.c_str());
   html += F("</textarea><button>Enregistrer</button><p>Phrase d'essai</p><input name=phrase maxlength=100 value=\"");
@@ -5427,7 +5433,8 @@ void serviceVoice() {
     voiceState = SpeechState::Idle;
   }
   if (pendingSpeech.length() && voiceState.load() == SpeechState::Idle && !audioBusy()) {
-    speechRequest = applyPronunciations(pendingSpeech);
+    speechRequest = pendingSpeech;
+    speechHints = pronunciationHints(pendingSpeech);
     pendingSpeech = "";
     speechId = voiceGeneration;
     voiceState = SpeechState::Queued;
