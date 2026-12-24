@@ -50,6 +50,7 @@
 #include "french_date.h"
 #include "music.h"
 #include "world_airports.h"
+#include "charge_detector.h"
 #include "world_clock.h"
 #include "world_view.h"
 #include "follow.h"
@@ -212,6 +213,10 @@ RTC_NOINIT_ATTR uint32_t rtcUptimeS;
 RTC_NOINIT_ATTR uint32_t rtcPlannedRestart;
 RTC_NOINIT_ATTR uint32_t rtcResetMarker;
 RTC_NOINIT_ATTR uint32_t rtcResetReason;
+// Arret demande : le demarrage suivant s'endort avant d'allumer quoi que ce soit.
+RTC_NOINIT_ATTR uint32_t rtcPowerOff, rtcPowerOffTestS;
+RTC_NOINIT_ATTR uint32_t rtcOffMarker, rtcOffSeconds, rtcOffWake;  // bilan du dernier arret
+RTC_NOINIT_ATTR int32_t rtcOffFirstMv, rtcOffLastMv;
 int bootResetReason = 0;
 uint32_t previousUptimeS = 0;
 bool previousRestartPlanned = false;
@@ -586,6 +591,7 @@ void restartBoard() {
   while (true) {}
 }
 
+bool powerOff(uint32_t testSeconds = 0);
 const char* activeWifiSsid();
 void requestPlaneEnrich(int index);
 void copyFrenchForScreen(char* dst, size_t capacity, const char* src);
@@ -1780,6 +1786,7 @@ bool alertVisible() {
 }
 
 // Le carillon se tait de 22 h a 7 h, et tant que l'heure n'est pas connue.
+bool powerConfirmOpen = false;
 bool alertSoundAllowed() {
   const int hour = localHour();
   return alertMode == 2 && hour >= 0 && !isNightHour(hour);
@@ -1818,7 +1825,7 @@ void checkAlerts() {
   strlcpy(alertHex, p.hex, sizeof(alertHex));
   alertStartedMs = now;
   alertMemory.remember(p.hex, bestKind, now);
-  if (alertSoundAllowed() && audioReady() && (musicActive() || !audioBusy())) audioRequestChime();
+  if (alertSoundAllowed() && audioReady() && (musicActive() || !audioBusy())) audioRequestJingle(bestKind == AlertKind::Emergency ? Jingle::Emergency : Jingle::Alarm);
 }
 
 int alertPlane() {
@@ -2719,6 +2726,17 @@ void drawMenuPanel(uint16_t green, uint16_t text, uint16_t panel) {
       drawButton(166, 344, halfW, 35, "RETOUR", green, text);
       return;
     }
+    if (powerConfirmOpen) {
+      const uint16_t orange = rgb565(255, 166, 55);
+      drawPanelFrame("ÉTEINDRE ?");
+      drawTextCentered(240, 160, "POUR RALLUMER :", green, 1);
+      drawTextCentered(240, 190, "BRANCHE LE CHARGEUR", text, 1);
+      drawTextCentered(240, 214, "OU GARDE LE DOIGT 3 S SUR L'ÉCRAN", text, 1);
+      if (firmwarePending) drawTextCentered(240, 254, "MISE À JOUR : ATTENDS UNE MINUTE", orange, 1);
+      drawButton(leftX, 290, halfW, 44, "ÉTEINDRE", orange, text);
+      drawButton(rightX, 290, halfW, 44, "ANNULER", green, text);
+      return;
+    }
     if (placeOpen) {
       drawPanelFrame("LIEU");
       char npa[24];
@@ -2752,7 +2770,8 @@ void drawMenuPanel(uint16_t green, uint16_t text, uint16_t panel) {
     }
     drawSlider(256, "LUMINOSITÉ", brightness.current(nightActive), green, text);
     drawSlider(298, "VOLUME", volume.current(nightActive), green, text);
-    drawButton(166, bottomY, halfW, bottomH, "FERMER", green, text);
+    drawButton(leftX, bottomY, halfW, bottomH, "ÉTEINDRE", rgb565(255, 166, 55), text);
+    drawButton(rightX, bottomY, halfW, bottomH, "FERMER", green, text);
     return;
   }
 
@@ -4706,6 +4725,12 @@ void handleStatus() {
   }
   doc["range_km"] = radarRangeKm;
   doc["npa"] = currentPostal;
+  if (rtcOffMarker == kNetworkMarker) {  // dernier arret : 1 chargeur, 2 doigt, 3 essai
+    doc["off_wake"] = rtcOffWake;
+    doc["off_s"] = rtcOffSeconds;
+    doc["off_mv_first"] = rtcOffFirstMv;
+    doc["off_mv_last"] = rtcOffLastMv;
+  }
   doc["travel"] = !travelling ? "" : travelAirport >= 0 ? kWorldAirports[travelAirport].code : "libre";
   doc["home_npa"] = homePostal;
   doc["postal_keyboard_open"] = postalKeyboardOpen;
@@ -4849,6 +4874,46 @@ void handleScreen() {
 
 // Pour les essais : /follow?hex=4b1234 (sans hex : l'avion le plus rapide), /follow?do=stop
 void toggleAircraftFollow(const LivePlane& plane);
+// Joue le jingle, puis redemarre dans un etat neuf qui s'endort aussitot (sleepWhileOff).
+// Refuse tant qu'une mise a jour n'est pas confirmee : ce redemarrage remettrait l'ancienne.
+bool powerOff(uint32_t testSeconds) {
+  if (firmwarePending) return false;
+  Log.println("[POWER] Arret demande");
+  powerConfirmOpen = false;
+  appView = AppView::Radar;
+  cancelVoice();
+  musicStop();
+  std::fill(frame, frame + kWidth * kHeight, 0);
+  drawTextCentered(kRadarCx, 226, "À BIENTÔT", rgb565(158, 242, 207), 2);
+  presentFrame();
+  const uint32_t started = millis();
+  while (audioReady() && audioBusy() && millis() - started < 1500) delay(20);
+  if (audioReady() && audioRequestJingle(Jingle::Shutdown)) {
+    const uint32_t playing = millis();
+    while (audioBusy() && millis() - playing < 4000) delay(20);
+  }
+  ledcWrite(1, 0);
+  rtcPowerOffTestS = testSeconds;
+  rtcPowerOff = kNetworkMarker;
+  restartBoard();
+  return true;
+}
+
+// Arret a distance ; « test » rallume tout seul au bout de N secondes.
+void handlePower() {
+  if (statusServer.arg("do") != "off") {
+    statusServer.send(400, "text/plain", "/power?do=off[&test=secondes]");
+    return;
+  }
+  if (firmwarePending) {
+    statusServer.send(409, "text/plain", "mise a jour non confirmee");
+    return;
+  }
+  statusServer.send(200, "text/plain", "arret");
+  delay(100);
+  powerOff(statusServer.arg("test").toInt());
+}
+
 void handleFollow() {
   if (statusServer.arg("do") == "stop") {
     stopFollowing();
@@ -4893,7 +4958,10 @@ void handleAudioPage() {
             "<button id=c style='background:#f0c858' onclick=\"if(confirm('Ampli DIN sur TXD (gris), micro SD sur RXD (marron), rien sur GP0 ?'))"
             "fetch('/audio/confirm?v=2').then(()=>alert('Confirme, redemarrage'))\">Confirmer le cablage TXD/RXD</button>"
             "<button onclick=\"go('tone?f=880&ms=500')\">Bip 880 Hz</button>"
-            "<button onclick=\"go('chime')\">Carillon</button>"
+            "<button onclick=\"go('chime?son=demarrage')\">Démarrage</button>"
+            "<button onclick=\"go('chime?son=arret')\">Arrêt</button>"
+            "<button onclick=\"go('chime?son=alarme')\">Alarme</button>"
+            "<button onclick=\"go('chime?son=urgence')\">Urgence</button>"
             "<button onclick=\"go('echo?ms=3000')\">Echo 3 s (parle apres le bip)</button>"
             "<button onclick=\"go('lines')\">Tester les fils D+ et D-</button>"
             "<button onclick=\"go('level?ms=500')\">Mesurer le micro</button>"
@@ -4918,7 +4986,11 @@ void handleAudioTone() {
   sendAudioResult(audioRequestTone(f, ms));
 }
 
-void handleAudioChime() { sendAudioResult(audioRequestChime()); }
+void handleAudioChime() {
+  const String which = statusServer.arg("son");
+  sendAudioResult(audioRequestJingle(which == "arret" ? Jingle::Shutdown : which == "alarme" ? Jingle::Alarm :
+                                     which == "urgence" ? Jingle::Emergency : Jingle::Startup));
+}
 
 void handleAudioEcho() {
   const int ms = statusServer.hasArg("ms") ? statusServer.arg("ms").toInt() : 3000;
@@ -5780,7 +5852,7 @@ Slider activeSlider = Slider::None;
 
 Slider sliderAt(uint16_t x, uint16_t y) {
   const bool settings = appView == AppView::Settings && !infoOpen && !wifiOpen && !preferencesOpen &&
-                        !postalKeyboardOpen && !ownerKeyboard && !placeOpen;
+                        !postalKeyboardOpen && !ownerKeyboard && !placeOpen && !powerConfirmOpen;
   if (settings && inRect(x, y, kSliderX, 256, kSliderW, kSliderH)) return Slider::Brightness;
   if ((settings || appView == AppView::Music) && inRect(x, y, kSliderX, 298, kSliderW, kSliderH)) return Slider::Volume;
   return Slider::None;
@@ -5926,6 +5998,11 @@ void handleTap(uint16_t x, uint16_t y) {
         handlePostalKeyboardTap(x, y);
         return;
       }
+      if (powerConfirmOpen) {
+        if (inRect(x, y, 88, 290, 148, 44)) powerOff();
+        else if (inRect(x, y, 244, 290, 148, 44)) powerConfirmOpen = false;
+        return;
+      }
       if (placeOpen) {
         if (inRect(x, y, 88, 130, 148, 37)) showWorld(WorldView());
         else if (inRect(x, y, 244, 130, 148, 37)) travelSurprise();
@@ -5956,7 +6033,8 @@ void handleTap(uint16_t x, uint16_t y) {
       if (inRect(x, y, 88, 130, 148, 37)) { infoOpen = true; return; }
       if (inRect(x, y, 244, 130, 148, 37)) { preferencesOpen = true; return; }
       if (inRect(x, y, 244, 172, 148, 37)) { startWifiPortal(); wifiOpen = true; return; }
-      if (inRect(x, y, 166, 338, 148, 42)) {
+      if (inRect(x, y, 88, 338, 148, 42)) { powerConfirmOpen = true; return; }
+      if (inRect(x, y, 244, 338, 148, 42)) {
         appView = AppView::Radar;
         return;
       }
@@ -6590,8 +6668,56 @@ void serviceFirmwareCheck(uint32_t now) {
   }
 }
 
+// Releve brut de la batterie, en millivolts.
+int batteryMillivolts() {
+  uint32_t total = 0;
+  for (int i = 0; i < 32; ++i) total += analogReadMilliVolts(kBatteryPin);
+  return static_cast<int>(total / 32.0f * 3.0f / 0.980952f);
+}
+
+// Appareil « eteint » : ni ecran, ni Wi-Fi, ni taches ; un coup d'oeil par seconde au chargeur
+// et a l'ecran tactile. L'interrupteur de la batterie, lui, coupe vraiment tout.
+void sleepWhileOff() {
+  if (rtcPowerOff != kNetworkMarker) return;
+  rtcPowerOff = 0;
+  pinMode(kBacklightPin, OUTPUT);
+  digitalWrite(kBacklightPin, LOW);
+  Wire.begin(kI2cSda, kI2cScl, 400000);
+  initExio();  // ecran maintenu en reset
+  initTouch();
+  setCpuFrequencyMhz(80);
+  ChargeDetector charger;
+  int held = 0;
+  uint32_t seconds = 0, wake = 0;
+  rtcOffFirstMv = batteryMillivolts();
+  while (!wake) {
+    esp_sleep_enable_timer_wakeup(1000000);
+    esp_light_sleep_start();
+    ++seconds;
+    rtcOffLastMv = batteryMillivolts();
+    uint16_t x, y;
+    bool updated = false, touched = false;
+    for (int i = 0; i < 3 && !updated; ++i) {
+      touched = readTouch(x, y, updated);
+      if (!updated) delay(8);
+    }
+    held = touched ? held + 1 : 0;
+    if (charger.plugged(rtcOffLastMv)) wake = 1;
+    else if (seconds > 3 && held >= 3) wake = 2;
+    else if (rtcPowerOffTestS && seconds >= rtcPowerOffTestS) wake = 3;
+  }
+  rtcOffWake = wake;
+  rtcOffSeconds = seconds;
+  rtcOffMarker = kNetworkMarker;
+  rtcResetReason = ESP_RST_SW;
+  rtcResetMarker = rtcPlannedRestart = kNetworkMarker;
+  software_reset();
+  while (true) {}
+}
+
 void setup() {
   ensureFullReset();
+  sleepWhileOff();
   if (networkMarker == kNetworkMarker) {
     previousNetworkStage = networkStage;
     previousUptimeS = rtcUptimeS;
@@ -6644,6 +6770,7 @@ void setup() {
   statusServer.on("/crash", HTTP_GET, handleCrash);
   statusServer.on("/screen", HTTP_GET, handleScreen);
   statusServer.on("/follow", HTTP_GET, handleFollow);
+  statusServer.on("/power", HTTP_GET, handlePower);
   statusServer.on("/tap", HTTP_GET, handleTouchRequest);
   statusServer.on("/music", HTTP_GET, handleMusic);
   statusServer.on("/audio/tone", HTTP_GET, handleAudioTone);
@@ -6713,7 +6840,10 @@ void serviceAudioStart(uint32_t now) {
       return;
     }
     // TXD porte les données de l’ampli et RXD celles du micro.
-    audioBegin();
+    // Jingle au demarrage normal seulement, pas apres un plantage en pleine nuit.
+    if (audioBegin() && (bootResetReason == ESP_RST_POWERON || bootResetReason == ESP_RST_SW)) {
+      audioRequestJingle(Jingle::Startup);
+    }
     audioStartedAtMs = now;
   }
   if (audioStartDone && !audioStableMarked && audioStartedAtMs &&

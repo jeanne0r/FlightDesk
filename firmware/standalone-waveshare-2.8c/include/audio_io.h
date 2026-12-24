@@ -3,6 +3,8 @@
 #include <Arduino.h>
 #include <ArduinoJson.h>
 
+#include "jingles.h"
+
 // Audio I2S du FlightDesk Waveshare 2.8C (micro INMP441 + ampli MAX98357A).
 //
 // Brochage sur le connecteur 12 broches :
@@ -37,7 +39,7 @@ bool audioBegin();
 
 // Demandes asynchrones, exécutées par la tâche audio. Retournent false si occupé.
 bool audioRequestTone(uint16_t frequencyHz, uint16_t durationMs);
-bool audioRequestChime();
+bool audioRequestJingle(Jingle which);  // par-dessus la musique si besoin
 bool audioRequestEcho(uint32_t recordMs);  // enregistre puis rejoue
 bool audioRequestLevel(uint32_t durationMs);
 

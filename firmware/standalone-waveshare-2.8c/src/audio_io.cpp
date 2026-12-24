@@ -21,7 +21,7 @@ constexpr i2s_port_t kPort = I2S_NUM_0;
 constexpr size_t kBlockFrames = 256;                     // trames stéréo par bloc
 constexpr size_t kRecordCapacity = kAudioSampleRate * 12;  // plus longue question
 
-enum class Job : uint8_t { None, Tone, Chime, Echo, Level, Question, Speech, Loopback, Lines, Music };
+enum class Job : uint8_t { None, Tone, Jingle, Echo, Level, Question, Speech, Loopback, Lines, Music };
 enum class State : uint8_t { Off, Idle, Playing, Recording, Measuring, Error };
 
 std::atomic<Job> pendingJob{Job::None};
@@ -130,6 +130,7 @@ const int16_t* musicRing = nullptr;
 size_t musicCapacity = 0;
 std::atomic<uint32_t> musicWritten{0}, musicPlayed{0}, musicStalls{0};
 std::atomic<bool> musicStopping{false}, musicFlush{false}, musicChime{false};
+std::atomic<Jingle> pendingJingle{Jingle::Startup};
 
 bool writeMono(const int16_t* samples, size_t count, float gain) {
   const float volume = (volumePercent / 100.0f) * gain;
@@ -189,6 +190,14 @@ void playTone(uint16_t frequency, uint32_t ms) {
     }
     if (!writeMono(block, n, 1.0f)) return;
     done += n;
+  }
+}
+
+void playJingle() {
+  static int16_t block[kBlockFrames];
+  JinglePlayer player(pendingJingle.load());
+  while (const size_t n = player.render(block, kBlockFrames)) {
+    if (!writeMono(block, n, 1.0f)) return;
   }
 }
 
@@ -419,8 +428,7 @@ void playMusic() {
       musicFlush = false;
     }
     if (musicChime.exchange(false)) {  // une alerte passe par-dessus la musique
-      playTone(988, 110);
-      playTone(1319, 160);
+      playJingle();
       writeSilence(120);
     }
     const uint32_t played = musicPlayed.load();
@@ -463,10 +471,9 @@ void audioTask(void*) {
         playTone(pendingFreq, pendingMs);
         writeSilence(40);
         break;
-      case Job::Chime:
+      case Job::Jingle:
         state = State::Playing;
-        playTone(988, 110);
-        playTone(1319, 160);
+        playJingle();
         writeSilence(40);
         break;
       case Job::Lines:
@@ -609,7 +616,6 @@ bool audioBegin() {
   }
   ready = true;
   state = State::Idle;
-  audioRequestChime();  // petit carillon au démarrage : preuve que l'ampli répond
   return true;
 #endif
 }
@@ -618,8 +624,9 @@ bool audioRequestTone(uint16_t frequencyHz, uint16_t durationMs) {
   return request(Job::Tone, constrain(frequencyHz, 100, 6000), constrain(durationMs, 20, 3000));
 }
 
-bool audioRequestChime() {
-  if (pendingJob != Job::Music) return request(Job::Chime, 0, 0);
+bool audioRequestJingle(Jingle which) {
+  if (pendingJob == Job::None || pendingJob == Job::Music) pendingJingle = which;
+  if (pendingJob != Job::Music) return request(Job::Jingle, 0, 0);
   musicChime = true;
   return true;
 }

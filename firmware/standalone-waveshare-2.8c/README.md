@@ -140,6 +140,16 @@ La carte et la liste des aéroports viennent de `tools/generate_world.py` (Natur
 OurAirports, domaine public). L'heure n'est pas affichée quand la règle d'été est particulière.
 La couverture dépend des récepteurs bénévoles : bonne en Europe et en Amérique du Nord, partielle ailleurs.
 
+## Sons et arrêt
+
+Jingles de démarrage et d'arrêt et alarme sont des compositions originales, calculées par
+`include/jingles.h`. L'alarme sonne plus longtemps pour un code 7500, 7600 ou 7700.
+
+**RÉGL → ÉTEINDRE** met la carte en sommeil : écran, Wi-Fi et processeur à l'arrêt. Elle se rallume
+quand la charge démarre (saut de tension de la batterie) ou avec un doigt gardé 3 s sur l'écran.
+Seul l'interrupteur de la batterie coupe vraiment le courant.
+`/power?do=off&test=20` éteint puis rallume au bout de 20 s.
+
 ## Suivi d'un avion
 
 Toucher un avion puis **SUIVRE**. L'avion glisse sur la carte ; elle se recentre seulement quand il
