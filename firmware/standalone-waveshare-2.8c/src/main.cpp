@@ -45,6 +45,7 @@
 #include "battery_level.h"
 #include "night_mode.h"
 #include "slider.h"
+#include "french_date.h"
 #include "music.h"
 #include "follow.h"
 #include "remote_log.h"
@@ -1702,13 +1703,16 @@ void expireTraffic(uint32_t now) {
 
 // Heure suisse, ou -1 tant que l'horloge n'est pas reglee.
 int localHour() {
-  const time_t now = time(nullptr);
-  if (now < 1700000000) return -1;
-  setenv("TZ", "CET-1CEST,M3.5.0,M10.5.0/3", 1);
-  tzset();
   struct tm clock = {};
-  localtime_r(&now, &clock);
-  return clock.tm_hour;
+  return swissClock(time(nullptr), clock) ? clock.tm_hour : -1;
+}
+
+String localDate() {
+  struct tm clock = {};
+  if (!swissClock(time(nullptr), clock)) return "";
+  char text[64];
+  frenchDate(clock, text, sizeof(text));
+  return text;
 }
 
 bool radarIsFree() {
@@ -4472,6 +4476,7 @@ void handleStatus() {
     doc["selected"]["enriched"] = p.enriched;
   }
   doc["git"] = FLIGHTDESK_GIT_REV;
+  doc["local_time"] = localDate();
   doc["firmware_pending"] = firmwarePending;
   doc["firmware_slot"] = esp_ota_get_running_partition()->label;
   doc["firmware_rejected"] = firmwareRejected;
@@ -5909,6 +5914,7 @@ void fetchAssistantReply() {
     instruction += named ? "Écris obligatoirement son prénom une fois dans cette réponse. "
                                 : "Ne dis pas son nom dans cette réponse, sauf si elle le demande. ";
   }
+  instruction += "Nous sommes le " + localDate() + ", heure suisse. Donne la date ou l'heure seulement si c'est utile. ";
   instruction += "Réponds sur tous les sujets. Utilise les informations du radar uniquement si la question le demande. ";
   const bool spoken = assistantAudio && assistantAudio[0];
   instruction += "Pour celui-là, utilise le vol désigné. Ne déduis pas la destination du cap. "
