@@ -2352,12 +2352,18 @@ void drawMapWatermark(uint16_t terrain, uint16_t forest, uint16_t road, uint16_t
   drawText(388, 256, "A1", label, 1);
 }
 
-// Deux fois sur trois environ, on s'adresse au proprietaire par son nom.
-bool greetOwner() { return ownerName[0] && esp_random() % 3 != 0; }
+// Une fois sur cinq en moyenne, jamais deux fois de suite : 3 à 5 textes sans le nom entre deux.
+bool greetOwner() {
+  static std::atomic<int> quiet{2};
+  if (!ownerName[0] || quiet.fetch_sub(1) > 0) return false;
+  quiet = 3 + esp_random() % 3;
+  return true;
+}
 
-// Consigne pour Gemini, vide quand ce n'est pas le tour du nom.
+// Hors de son tour, le nom est interdit : les anciens gags joints à la demande le contiennent.
 String ownerRule(bool wanted) {
-  if (!wanted) return "";
+  if (!ownerName[0]) return "";
+  if (!wanted) return String("N'écris pas le prénom ") + ownerName + ". ";
   return String("Obligatoire : adresse-toi à ") + ownerName + ", un ami, et écris son prénom une fois dans le texte. ";
 }
 
