@@ -4621,9 +4621,10 @@ void loadLocationSettings() {
   copyClean(ownerName, sizeof(ownerName), prefs.getString("owner", "").c_str(), "");
   prefs.end();
   copyClean(homePostal, sizeof(homePostal), savedHomePostal.c_str(), "1188");
-  copyClean(currentPostal, sizeof(currentPostal), npa.c_str(), "1188");
-  radarLat = lat;
-  radarLon = lon;
+  // Toujours la maison au demarrage : un radar glisse a la main ne vaut que pour la session.
+  copyClean(currentPostal, sizeof(currentPostal), homePostal, "1188");
+  radarLat = homeLat;
+  radarLon = homeLon;
   radarBaseDirty = true;
 }
 
@@ -6477,8 +6478,7 @@ void pollTouch() {
     if (activeSlider != Slider::None) {
       releaseSlider();
     } else if (mapDragging) {
-      if (!travelling) saveLocationSettings();
-      else if (travelAirport < 0) { travelLat = radarLat; travelLon = radarLon; }
+      if (travelling && travelAirport < 0) { travelLat = radarLat; travelLon = radarLon; }
       mapReloadAfterMs = millis() + 250;
       lastMapFetchMs = 0;
       lastTrafficFetchMs = 0;
