@@ -2663,7 +2663,9 @@ void drawAircraftPopup(uint16_t green, uint16_t text, uint16_t panel) {
 void drawEnlargedPhoto(uint16_t green, uint16_t text) {
   fillRoundRect(56, 80, 368, 321, 18, rgb565(5, 16, 20));
   drawRoundRect(56, 80, 368, 321, 18, green);
-  drawTextCentered(240, 102, selectedPhotoReady() && selectedPlane >= 0 ? planeCallsign(selectedPlane) : "PHOTO", text, 2);
+  const char* type = selectedPlane >= 0 ? planeType(selectedPlane) : "";
+  if (!type[0] || !strcmp(type, "TYPE INCONNU")) type = "PHOTO";
+  drawTextCentered(240, 102, type, text, textWidth(type, 2) <= 320 ? 2 : 1);
   if (selectedPhotoReady()) {
     for (int py = 0; py < kPhotoZoomH; ++py) {
       for (int px = 0; px < kPhotoZoomW; ++px) {
@@ -2903,11 +2905,30 @@ void drawAircraftSymbol(int index, uint16_t color, uint16_t accent) {
   };
 
   if (icon == AircraftIcon::Helicopter) {
-    color = rgb565(255, 207, 126);
-    stroke(-9, 0, 6, 0);
-    stroke(1, -9, 1, 9);
-    stroke(-7, -3, -7, 3);
-    drawCircle(x, y, 5, color);
+    // Vu de dessus : cabine ovale, poutre fine, rotor de queue et quatre pales qui tournent.
+    const uint16_t body = rgb565(255, 190, 90);
+    const auto at = [&](float along, float side, int& px, int& py) {
+      px = lroundf(x + along * forwardX - side * forwardY);
+      py = lroundf(y + along * forwardY + side * forwardX);
+    };
+    int ax, ay, bx, by;
+    blendFillCircle(x, y, 14, color, 34);
+    at(-3, 0, ax, ay);
+    at(-17, 0, bx, by);
+    drawThickLine(ax, ay, bx, by, body);
+    at(-17, -4, ax, ay);
+    at(-17, 4, bx, by);
+    drawLine(ax, ay, bx, by, body);
+    for (int along = -3; along <= 5; ++along) {
+      at(along, 0, ax, ay);
+      fillCircle(ax, ay, along < 0 ? 3 : 4, body);
+    }
+    const float spin = millis() % 1800 * (TWO_PI / 1800.0f);
+    for (int blade = 0; blade < 4; ++blade) {
+      const float angle = spin + blade * HALF_PI;
+      drawLine(x, y, lroundf(x + 14 * cosf(angle)), lroundf(y + 14 * sinf(angle)), color);
+    }
+    fillCircle(x, y, 1, rgb565(20, 40, 38));
     return;
   }
   const int length = icon == AircraftIcon::Super ? 14 : icon == AircraftIcon::Heavy ? 11 :
