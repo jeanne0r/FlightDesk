@@ -57,8 +57,9 @@ les téléchargements et ralentit le Wi-Fi et le processeur. Le premier toucher 
 sans rien sélectionner. La carte reste sous tension : ce n’est pas un arrêt complet.
 Commande de test : `/display/sleep?on=1` ou `on=0`.
 
-**PROPRIÉTAIRE** ouvre le clavier. Le nom s’affiche au démarrage et dans **RÉGL → INFO**,
-et n’est envoyé à aucun service.
+**PROPRIÉTAIRE** ouvre le clavier. Le nom s’affiche au démarrage et dans **RÉGL → INFO**.
+Il est envoyé à Gemini, qui l’emploie environ une fois sur trois dans les gags, les
+réponses et les détails. Sans nom enregistré, rien n’est envoyé.
 
 La carte utilise les données [OpenStreetMap](https://www.openstreetmap.org/copyright),
 distribuées sous licence ODbL. Le crédit s’affiche au démarrage et dans **RÉGL → INFO**. Le trafic provient dans l'ordre d'[adsb.fi](https://adsb.fi/),

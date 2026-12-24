@@ -2258,9 +2258,18 @@ String spokenTemperature(float degrees) {
          (abs(value) > 1 ? " degrés" : " degré");
 }
 
+// Une fois sur trois environ, on s'adresse au proprietaire par son nom.
+bool greetOwner() { return ownerName[0] && esp_random() % 3 == 0; }
+
+// Consigne pour Gemini ; vide sans nom ou quand ce n'est pas le tour.
+String ownerRule() {
+  if (!greetOwner()) return "";
+  return String("Tu t'adresses à ") + ownerName + ", un ami : glisse son nom une seule fois, naturellement. ";
+}
+
 String weatherSpeech() {
   if (weatherCode < 0) return "";
-  String summary = String("Actuellement, ") + spokenWeather(weatherCode) + ", " +
+  String summary = (greetOwner() ? String("Salut ") + ownerName + ". " : String()) + "Actuellement, " + spokenWeather(weatherCode) + ", " +
                    spokenTemperature(weatherTemperatureC) + ". Vent à " + String(weatherWindKmh, 0) +
                    " kilomètres à l’heure. ";
   for (int i = 0; i < weatherForecastCount; ++i) {
@@ -3661,6 +3670,7 @@ void fetchAircraftAnecdote(const AnecdoteRequest& plane) {
                   "Maximum 300 caracteres au total, sans titre ni markdown. "
                   "N'invente aucun fait sur cet exemplaire, sa destination ou son histoire. "
                   "Si le modele est inconnu, dis que les donnees sont insuffisantes. ";
+  prompt += ownerRule();
   prompt += "Vol: "; prompt += plane.callsign;
   prompt += "; type: "; prompt += plane.type;
   prompt += "; immatriculation: "; prompt += plane.registration;
@@ -3826,7 +3836,9 @@ void fetchJoke() {
   prompt += "Deux phrases maximum, 220 caractères maximum, sans titre, sans Markdown ni emoji. "
             "Pour les nombres, ";
   prompt += numberRule();
-  prompt += ". Évite ces chutes déjà racontées : ";
+  prompt += ". ";
+  prompt += ownerRule();
+  prompt += "Évite ces chutes déjà racontées : ";
   for (int i = 0; i < jokeHistoryCount; ++i) {
     prompt += "\n- ";
     prompt += jokeHistory[i];
@@ -5382,6 +5394,11 @@ void fetchAssistantReply() {
                        "Pour les nombres, ";
   instruction += numberRule();
   instruction += ". ";
+  if (ownerName[0]) {
+    instruction += String("La personne qui te parle s'appelle ") + ownerName + ". Sois amical et tutoie-la. ";
+    instruction += greetOwner() ? "Glisse son nom une fois dans cette réponse. "
+                                : "Ne dis pas son nom dans cette réponse, sauf si elle le demande. ";
+  }
   if (openAssistant.load()) instruction += "Réponds sur tous les sujets. Utilise les informations du radar uniquement si la question le demande. ";
   else instruction += "Limite tes réponses à l’aviation et aux vols. ";
   const bool spoken = assistantAudio && assistantAudio[0];
